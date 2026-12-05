@@ -2,8 +2,11 @@ namespace WindowLogger;
 
 internal sealed class WindowCaptureState
 {
+    private const string UnknownExecutable = "unknown";
+    private static readonly TimeSpan ExecutableRetryInterval = TimeSpan.FromSeconds(5);
     private Capture? _persisted;
     private Capture? _pending;
+    private DateTime _nextExecutableRetry;
 
     public void Observe(
         DateTime observedAt,
@@ -14,15 +17,26 @@ internal sealed class WindowCaptureState
     {
         Flush(append);
         WindowInfo? current = inactive ? window ?? _persisted?.Window : window;
-        if (_persisted is { } previous && previous.Inactive == inactive && previous.Window == current)
+        string executable = UnknownExecutable;
+        if (current is { } identified)
+        {
+            bool sameProcess = _persisted?.Window?.ProcessId == identified.ProcessId;
+            if (sameProcess && (_persisted!.Executable != UnknownExecutable || observedAt < _nextExecutableRetry))
+            {
+                executable = _persisted.Executable;
+            }
+            else
+            {
+                executable = executableFor(identified.ProcessId);
+                _nextExecutableRetry = observedAt + ExecutableRetryInterval;
+            }
+        }
+        if (_persisted is { } previous && previous.Inactive == inactive && previous.Window == current &&
+            previous.Executable == executable)
         {
             return;
         }
 
-        string executable = current is not { } identified ? "unknown"
-            : _persisted is { } last && last.Window?.ProcessId == identified.ProcessId
-                ? last.Executable
-                : executableFor(identified.ProcessId);
         _pending = new Capture(observedAt, inactive, current, executable);
         Flush(append);
     }

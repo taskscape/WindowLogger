@@ -96,11 +96,12 @@ internal static class Program
         }
 
         bool replace = args.Length == 4;
-        using var database = new ActivityDatabase(args[2]);
-        IEnumerable<ActivityRecord> records = replace
-            ? ActivityCsv.ReadStrict(args[1])
-            : ActivityCsv.Read(args[1], Console.Error.WriteLine);
-        int count = database.Import(records, replace);
+        using IDisposable? reservation = OperatingSystem.IsWindows()
+            ? CollectorInstance.TryAcquire()
+                ?? throw new InvalidOperationException("Stop the WindowLogger collector or wait for the other history change before importing.")
+            : null;
+        using IDisposable? databaseLease = OperatingSystem.IsWindows() ? CollectorInstance.AcquireDatabaseLease(args[2]) : null;
+        int count = ActivityCsv.Import(args[1], args[2], replace, Console.Error.WriteLine);
         Console.WriteLine($"Imported {count} records into {args[2]}.");
         return 0;
     }

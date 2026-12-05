@@ -97,10 +97,24 @@ public sealed class ActivityDatabase : IDisposable
         command.ExecuteNonQuery();
     }
 
-    public int Import(IEnumerable<ActivityRecord> records, bool replace = false)
+    public int Import(IEnumerable<ActivityRecord> records, bool replace = false) =>
+        Import(records, replace, checkOverlap: false);
+
+    internal int ImportCsv(IEnumerable<ActivityRecord> records, bool replace) =>
+        Import(records, replace, checkOverlap: !replace);
+
+    private int Import(IEnumerable<ActivityRecord> records, bool replace, bool checkOverlap)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         using SqliteTransaction transaction = _connection.BeginTransaction();
+        long previousId = 0;
+        if (checkOverlap)
+        {
+            using SqliteCommand latest = _connection.CreateCommand();
+            latest.Transaction = transaction;
+            latest.CommandText = "SELECT IFNULL(MAX(id), 0) FROM activity_events;";
+            previousId = (long)latest.ExecuteScalar()!;
+        }
         if (replace)
         {
             using SqliteCommand clearCommand = _connection.CreateCommand();
@@ -123,6 +137,10 @@ public sealed class ActivityDatabase : IDisposable
             throw new InvalidDataException("The import contained no valid activity records; the existing database was not changed.");
         }
 
+        if (previousId != 0 && count != 0)
+        {
+            EnsureNoImportOverlap(transaction, previousId);
+        }
         transaction.Commit();
         return count;
     }
@@ -206,7 +224,8 @@ public sealed class ActivityDatabase : IDisposable
         transaction.Commit();
     }
 
-    private IEnumerable<ActivityRecord> ReadRows(SqliteTransaction transaction, DateTime? fromUtc, DateTime? toUtc)
+    private IEnumerable<ActivityRecord> ReadRows(SqliteTransaction transaction, DateTime? fromUtc, DateTime? toUtc,
+        long? maximumId = null, long? afterId = null)
     {
         using SqliteCommand command = _connection.CreateCommand();
         command.Transaction = transaction;
@@ -221,11 +240,80 @@ public sealed class ActivityDatabase : IDisposable
             command.CommandText += $" AND {_timestampSql} < $to";
             command.Parameters.AddWithValue("$to", toUtc.Value.Ticks);
         }
+        if (maximumId.HasValue)
+        {
+            command.CommandText += " AND id <= $maximumId";
+            command.Parameters.AddWithValue("$maximumId", maximumId.Value);
+        }
+        if (afterId.HasValue)
+        {
+            command.CommandText += " AND id > $afterId";
+            command.Parameters.AddWithValue("$afterId", afterId.Value);
+        }
         command.CommandText += $" ORDER BY {_timestampSql}, id;";
         using SqliteDataReader reader = command.ExecuteReader();
         while (reader.Read())
         {
             yield return ReadRecord(reader);
+        }
+    }
+
+    private void EnsureNoImportOverlap(SqliteTransaction transaction, long previousId)
+    {
+        using var existing = GetHistorySpans(ReadRows(transaction, null, null, maximumId: previousId)).GetEnumerator();
+        using var incoming = GetHistorySpans(ReadRows(transaction, null, null, afterId: previousId)).GetEnumerator();
+        bool hasExisting = existing.MoveNext();
+        bool hasIncoming = incoming.MoveNext();
+        while (hasExisting && hasIncoming)
+        {
+            if (existing.Current.End < incoming.Current.Start)
+            {
+                hasExisting = existing.MoveNext();
+            }
+            else if (incoming.Current.End < existing.Current.Start)
+            {
+                hasIncoming = incoming.MoveNext();
+            }
+            else
+            {
+                throw new InvalidDataException(
+                    "The import overlaps existing activity or shares a boundary timestamp. Import a disjoint range or use --replace.");
+            }
+        }
+    }
+
+    private static IEnumerable<(DateTime Start, DateTime End)> GetHistorySpans(IEnumerable<ActivityRecord> records)
+    {
+        DateTime? start = null;
+        DateTime last = default;
+        bool sessionOpen = false;
+        foreach (ActivityRecord record in records)
+        {
+            DateTime timestamp = record.UtcTimestamp;
+            switch (record.Kind)
+            {
+                case ActivityRecordKind.SessionStart:
+                    if (start.HasValue)
+                    {
+                        yield return (start.Value, sessionOpen ? timestamp : last);
+                    }
+                    start = timestamp;
+                    sessionOpen = true;
+                    break;
+                case ActivityRecordKind.SessionEnd:
+                    yield return (start ?? timestamp, timestamp);
+                    start = null;
+                    sessionOpen = false;
+                    break;
+                default:
+                    start ??= timestamp;
+                    break;
+            }
+            last = timestamp;
+        }
+        if (start.HasValue)
+        {
+            yield return (start.Value, sessionOpen ? DateTime.MaxValue : last);
         }
     }
 
@@ -321,7 +409,7 @@ public sealed class ActivityDatabase : IDisposable
         DateTime? checkpoint = ReadCheckpoint(transaction, boundary.Id);
         long recoveryTicks = Math.Max(latestTicks, recoveryTime.ToUniversalTime().Ticks);
         long endTicks = checkpoint.HasValue
-            ? Math.Clamp(checkpoint.Value.Ticks, latestTicks, recoveryTicks)
+            ? Math.Max(checkpoint.Value.Ticks, latestTicks)
             : latestTicks + Math.Min(maximumUncertainInterval.Ticks, recoveryTicks - latestTicks);
         ActivityRecord recovered = ActivityRecord.Create(new DateTime(endTicks, DateTimeKind.Utc).ToLocalTime(),
             string.Empty, "SessionEnd");

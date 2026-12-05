@@ -13,6 +13,7 @@ using System.Windows.Threading;
 using Microsoft.Win32;
 using WindowLogger.Shared.Activity;
 using WindowLogger.Shared.Configuration;
+using WindowLogger.Shared.IO;
 using WindowLogger.Shared.Settings;
 
 namespace WindowLoggerConfigGui;
@@ -31,11 +32,14 @@ public partial class MainWindow : Window
     private int _loadedCategoryIndex = -1;
     private readonly DispatcherTimer _dashboardTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly DispatcherTimer _pauseStatusTimer = new() { Interval = TimeSpan.FromMilliseconds(100) };
+    private readonly CancellationTokenSource _windowClosing = new();
     private UserSettings _userSettings = new();
     private Process? _loggerProcess;
     private EventWaitHandle? _loggerStopEvent;
     private CollectorPauseControl? _loggerPauseControl;
-    private bool _ownsLogger;
+    private bool _startingLogger;
+    private bool _loggerReady;
+    private bool _settingsLoadFailed;
     private bool _stoppingLogger;
     private bool _savingUserSettings;
     private bool _closing;
@@ -43,8 +47,11 @@ public partial class MainWindow : Window
     private DateTime _dashboardAnchor = DateTime.Today;
     private DateTime _dashboardRangeStart;
     private DateTime _dashboardRangeEnd;
-    private ActivityRecord[] _currentAnalyticsRecords = [];
-    private ActivityRecord[] _previousAnalyticsRecords = [];
+    private readonly DashboardDataSource _dashboardDataSource = new();
+    private readonly DispatcherTimer _analyticsDebounce = new() { Interval = TimeSpan.FromMilliseconds(180) };
+    private CancellationTokenSource? _analyticsJob;
+    private int _analyticsRevision;
+    private int _analyticsRequest;
     private DashboardSnapshot? _dashboardSnapshot;
     private DashboardSnapshot? _analyticsView;
     private TimelineSelection? _timelineSelection;
@@ -81,29 +88,29 @@ public partial class MainWindow : Window
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
         _pauseStatusTimer.Tick += (_, _) => RefreshTrackingControls();
+        _analyticsDebounce.Tick += RefreshAnalyticsAsync;
         _dashboardTimer.Tick += (_, _) =>
         {
             RefreshDashboard();
-            if (++_dashboardTimerTicks % 15 == 0)
+            if (++_dashboardTimerTicks % 15 == 0 && _analyticsJob is null && !_analyticsDebounce.IsEnabled)
             {
                 LoadAnalyticsData();
             }
         };
     }
 
-    private void MainWindow_Loaded(object sender, RoutedEventArgs e)
+    private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
         TryLoadDefaultConfig();
         LoadUserSettings();
-        DetectExistingLogger();
         RefreshDashboard();
         _controlCenterLoaded = true;
         LoadAnalyticsData();
         RefreshRuleTester();
         _dashboardTimer.Start();
-        if (_userSettings.StartTrackingOnLaunch && !IsLoggerRunning())
+        if (_userSettings.StartTrackingOnLaunch)
         {
-            StartTracking();
+            await StartTrackingAsync();
         }
     }
 
@@ -171,7 +178,8 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"User settings could not be loaded; defaults will be used.\n{ex.Message}",
+            _settingsLoadFailed = true;
+            MessageBox.Show(this, $"Tracking settings could not be loaded. Review the defaults under Privacy & Settings and save them before starting tracking.\n{ex.Message}",
                 "Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
             _userSettings = new UserSettings();
         }
@@ -191,7 +199,7 @@ public partial class MainWindow : Window
 
     private async void SaveUserSettings_Click(object sender, RoutedEventArgs e)
     {
-        if (_savingUserSettings || _stoppingLogger)
+        if (_savingUserSettings || _stoppingLogger || _startingLogger)
         {
             return;
         }
@@ -205,7 +213,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        bool wasRunning = IsLoggerRunning() && _ownsLogger;
+        bool wasRunning = IsOwnedLoggerRunning();
         bool wasPaused = _loggerPauseControl?.IsPauseRequested == true;
         var settings = new UserSettings
         {
@@ -229,14 +237,20 @@ public partial class MainWindow : Window
             UserSettingsStore.Save(UserSettingsFile, settings);
             settingsSaved = true;
             _userSettings = settings;
+            _settingsLoadFailed = false;
 
+            bool restarted = false;
             if (wasRunning)
             {
                 if (!await StopTrackingAsync())
                 {
                     return;
                 }
-                StartTracking(startPaused: wasPaused);
+                restarted = await StartTrackingAsync(startPaused: wasPaused);
+                if (_closing)
+                {
+                    return;
+                }
             }
             else
             {
@@ -257,7 +271,7 @@ public partial class MainWindow : Window
                 database.DeleteBefore(DateTime.Now.AddDays(-_userSettings.RetentionDays));
             }
 
-            if (wasRunning)
+            if (restarted)
             {
                 SetStatus($"Settings saved to {UserSettingsFile}");
             }
@@ -295,40 +309,28 @@ public partial class MainWindow : Window
         return key?.GetValue("WindowLogger") is string value && !string.IsNullOrWhiteSpace(value);
     }
 
-    private void DetectExistingLogger()
-    {
-        Process[] existing = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(LoggerExe));
-        if (existing.Length > 0)
-        {
-            _loggerProcess = existing[0];
-            _ownsLogger = false;
-        }
-        foreach (Process process in existing.Skip(1))
-        {
-            process.Dispose();
-        }
-    }
-
-    private void StartTracking_Click(object sender, RoutedEventArgs e)
+    private async void StartTracking_Click(object sender, RoutedEventArgs e)
     {
         if (!_stoppingLogger && !_savingUserSettings)
         {
-            StartTracking();
+            await StartTrackingAsync();
         }
     }
 
-    private void StartTracking(bool? startPaused = null)
+    private async Task<bool> StartTrackingAsync(bool? startPaused = null)
     {
-        if (_closing || IsLoggerRunning())
+        if (_closing || _startingLogger || _settingsLoadFailed || IsOwnedLoggerRunning() ||
+            CollectorInstance.IsDatabaseRegistered(DatabaseFile))
         {
-            return;
+            return false;
         }
         if (!File.Exists(LoggerExe))
         {
             MessageBox.Show(this, $"Logger not found: {LoggerExe}", "Tracking", MessageBoxButton.OK, MessageBoxImage.Error);
-            return;
+            return false;
         }
 
+        _startingLogger = true;
         try
         {
             DisposeLoggerHandles();
@@ -336,35 +338,49 @@ public partial class MainWindow : Window
             bool paused = startPaused ?? _userSettings.StartTrackingPaused;
             _loggerStopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, stopEventName);
             _loggerPauseControl = CollectorPauseControl.Create(paused);
-            var startInfo = new ProcessStartInfo(LoggerExe)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = Path.GetDirectoryName(LoggerExe)
-            };
-            foreach (string argument in new[]
-                     {
-                         DatabaseFile, "--stop-event", stopEventName, "--pause-event", _loggerPauseControl.Name,
-                         "--settings", UserSettingsFile
-                     })
-            {
-                startInfo.ArgumentList.Add(argument);
-            }
+            using var startup = new CollectorStartup();
+            var startInfo = startup.CreateStartInfo(LoggerExe, DatabaseFile, UserSettingsFile, stopEventName,
+                _loggerPauseControl.Name);
             _loggerProcess = Process.Start(startInfo)
                 ?? throw new InvalidOperationException("The logger process could not be started.");
-            _ownsLogger = true;
-            RefreshDashboard();
+            RefreshTrackingControls();
+            await startup.WaitAsync(_loggerProcess, _windowClosing.Token);
+            _loggerReady = true;
+            return true;
+        }
+        catch (OperationCanceledException) when (_closing)
+        {
+            return false;
         }
         catch (Exception ex)
         {
-            DisposeLoggerHandles();
-            MessageBox.Show(this, ex.Message, "Tracking Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            if (!_closing)
+            {
+                if (IsOwnedLoggerRunning())
+                {
+                    _loggerStopEvent?.Set();
+                }
+                else
+                {
+                    DisposeLoggerHandles();
+                }
+                MessageBox.Show(this, ex.Message, "Tracking Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            return false;
+        }
+        finally
+        {
+            _startingLogger = false;
+            if (!_closing)
+            {
+                RefreshDashboard();
+            }
         }
     }
 
     private void PauseTracking_Click(object sender, RoutedEventArgs e)
     {
-        if (_stoppingLogger || _savingUserSettings || !_ownsLogger || !IsLoggerRunning() || _loggerPauseControl is null)
+        if (_stoppingLogger || _savingUserSettings || !_loggerReady || !IsOwnedLoggerRunning() || _loggerPauseControl is null)
         {
             return;
         }
@@ -391,7 +407,7 @@ public partial class MainWindow : Window
 
     private async Task<bool> StopTrackingAsync()
     {
-        if (_stoppingLogger || !_ownsLogger || _loggerProcess is not { } process)
+        if (_startingLogger || _stoppingLogger || _loggerProcess is not { } process)
         {
             return false;
         }
@@ -424,11 +440,14 @@ public partial class MainWindow : Window
                 DisposeLoggerHandles();
             }
             _stoppingLogger = false;
-            RefreshDashboard();
+            if (!_closing)
+            {
+                RefreshDashboard();
+            }
         }
     }
 
-    private bool IsLoggerRunning()
+    private bool IsOwnedLoggerRunning()
     {
         try
         {
@@ -449,27 +468,28 @@ public partial class MainWindow : Window
         _pauseStatusTimer.Stop();
         _loggerPauseControl?.Dispose();
         _loggerPauseControl = null;
-        _ownsLogger = false;
+        _loggerReady = false;
     }
 
     private void RefreshDashboard_Click(object sender, RoutedEventArgs e) => RefreshDashboard();
 
     private void RefreshTrackingControls()
     {
-        bool running = IsLoggerRunning();
-        bool owned = running && _ownsLogger;
-        bool busy = _stoppingLogger || _savingUserSettings;
+        bool owned = IsOwnedLoggerRunning();
+        bool external = !owned && CollectorInstance.IsDatabaseRegistered(DatabaseFile);
+        bool busy = _startingLogger || _stoppingLogger || _savingUserSettings;
         CollectorPauseState pauseState = _loggerPauseControl?.State ?? CollectorPauseState.Tracking;
         bool pending = owned && pauseState is CollectorPauseState.Pausing or CollectorPauseState.Resuming;
-        TrackingStatusText.Text = !running ? "Stopped" : !_ownsLogger ? "Running (external)" : pauseState switch
+        TrackingStatusText.Text = _startingLogger ? "Starting…" : external ? "Running (external)" :
+            !owned ? "Stopped" : !_loggerReady ? "Stopping…" : pauseState switch
         {
             CollectorPauseState.Pausing => "Pausing…",
             CollectorPauseState.Paused => "Paused",
             CollectorPauseState.Resuming => "Resuming…",
             _ => "Tracking"
         };
-        StartTrackingButton.IsEnabled = !running && !busy;
-        PauseTrackingButton.IsEnabled = owned && !pending && !busy;
+        StartTrackingButton.IsEnabled = !owned && !external && !busy && !_settingsLoadFailed;
+        PauseTrackingButton.IsEnabled = owned && _loggerReady && !pending && !busy;
         PauseTrackingButton.Content = pauseState is CollectorPauseState.Paused or CollectorPauseState.Resuming
             ? "Resume"
             : "Pause";
@@ -554,9 +574,11 @@ public partial class MainWindow : Window
         }
 
         (DateTime rangeStart, DateTime periodEnd) = GetPeriodRange(_dashboardAnchor, _dashboardPeriod);
-        if (rangeStart != _dashboardRangeStart || periodEnd != _dashboardPeriodEnd)
+        bool periodChanged = rangeStart != _dashboardRangeStart || periodEnd != _dashboardPeriodEnd;
+        if (periodChanged)
         {
             ClearTimelineSelection(render: false);
+            _dashboardSnapshot = new DashboardSnapshot { Timeline = [], PreviousTimeline = [], Categories = [], Applications = [] };
         }
         (_dashboardRangeStart, _dashboardPeriodEnd) = (rangeStart, periodEnd);
         (_previousRangeStart, DateTime previousPeriodEnd) = GetPeriodRange(
@@ -574,29 +596,12 @@ public partial class MainWindow : Window
             ? Min((_previousRangeStart.ToUniversalTime() + elapsed).ToLocalTime(), previousPeriodEnd)
             : previousPeriodEnd;
 
-        try
+        if (periodChanged)
         {
-            if (File.Exists(DatabaseFile))
-            {
-                using var database = new ActivityDatabase(DatabaseFile, readOnly: true);
-                _currentAnalyticsRecords = _dashboardRangeEnd > _dashboardRangeStart
-                    ? database.ReadSnapshot(_dashboardRangeStart, _dashboardRangeEnd).ToArray()
-                    : [];
-                _previousAnalyticsRecords = _previousRangeEnd > _previousRangeStart
-                    ? database.ReadSnapshot(_previousRangeStart, _previousRangeEnd).ToArray()
-                    : [];
-            }
-            else
-            {
-                _currentAnalyticsRecords = [];
-                _previousAnalyticsRecords = [];
-            }
-            ApplyAnalyticsFilters();
+            RenderAnalytics();
         }
-        catch (Exception ex)
-        {
-            SetStatus($"Timeline unavailable: {ex.Message}");
-        }
+        _analyticsRevision++;
+        ApplyAnalyticsFilters();
     }
 
     private static DateTime Min(DateTime first, DateTime second) => first <= second ? first : second;
@@ -630,29 +635,64 @@ public partial class MainWindow : Window
 
     private void ApplyAnalyticsFilters()
     {
-        if (_dashboardRangeEnd <= _dashboardRangeStart || _previousRangeEnd <= _previousRangeStart)
+        if (!_controlCenterLoaded || _closing)
         {
-            _dashboardSnapshot = new DashboardSnapshot
-            {
-                Timeline = [], PreviousTimeline = [], Categories = [], Applications = []
-            };
+            return;
         }
-        else
+        _analyticsRequest++;
+        _analyticsJob?.Cancel();
+        _analyticsDebounce.Stop();
+        _analyticsDebounce.Start();
+    }
+
+    private async void RefreshAnalyticsAsync(object? sender, EventArgs e)
+    {
+        _analyticsDebounce.Stop();
+        if (_closing || _analyticsJob is not null)
         {
-            string status = (AnalyticsStatusFilter.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "All";
-            _dashboardSnapshot = DashboardAnalytics.Build(
-                _currentAnalyticsRecords,
-                _previousAnalyticsRecords,
-                _settings,
-                _dashboardRangeStart,
-                _dashboardRangeEnd,
-                _previousRangeStart,
-                _previousRangeEnd,
-                AnalyticsSearchText.Text,
-                status);
+            return;
         }
 
-        RenderAnalytics();
+        int request = _analyticsRequest;
+        using var job = new CancellationTokenSource();
+        _analyticsJob = job;
+        try
+        {
+            int revision = _analyticsRevision;
+            string path = DatabaseFile;
+            string configuration = AppSettingsJson.Serialize(_settings);
+            string status = (AnalyticsStatusFilter.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "All";
+            string search = AnalyticsSearchText.Text;
+            DateTime start = _dashboardRangeStart;
+            DateTime end = _dashboardRangeEnd;
+            DateTime previousStart = _previousRangeStart;
+            DateTime previousEnd = _previousRangeEnd;
+            DashboardSnapshot snapshot = await Task.Run(() => _dashboardDataSource.Read(
+                revision, path, configuration, start, end, previousStart, previousEnd, search, status, job.Token), job.Token);
+            if (!job.IsCancellationRequested)
+            {
+                _dashboardSnapshot = snapshot;
+                RenderAnalytics();
+            }
+        }
+        catch (OperationCanceledException) when (job.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!job.IsCancellationRequested)
+            {
+                SetStatus($"Timeline unavailable: {ex.Message}");
+            }
+        }
+        finally
+        {
+            _analyticsJob = null;
+            if (!_closing && request != _analyticsRequest && !_analyticsDebounce.IsEnabled)
+            {
+                _analyticsDebounce.Start();
+            }
+        }
     }
 
     private void RenderAnalytics()
@@ -987,7 +1027,7 @@ public partial class MainWindow : Window
                 ? AppContext.BaseDirectory
                 : _userSettings.ReportFolder;
             Directory.CreateDirectory(reportFolder);
-            string reportPath = CreateReportPath(reportFolder, DateTime.Now);
+            string reportPath = ReportFile.CreatePath(reportFolder, DateTime.Now);
             string configuration = AppSettingsJson.Serialize(_settings);
             var startInfo = new ProcessStartInfo(AnalyserExe)
             {
@@ -1021,9 +1061,6 @@ public partial class MainWindow : Window
             MessageBox.Show(this, ex.Message, "Report Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
-
-    internal static string CreateReportPath(string folder, DateTime timestamp) =>
-        Path.Combine(folder, $"WindowLogger-Report-{timestamp:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.xlsx");
 
     private void RunDiagnostics_Click(object sender, RoutedEventArgs e)
     {
@@ -1432,8 +1469,7 @@ public partial class MainWindow : Window
             {
                 return;
             }
-            string json = AppSettingsJson.Serialize(_settings);
-            File.WriteAllText(path, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            AppSettingsJson.Save(path, _settings);
 
             _currentPath = path;
             _isDirty = false;
@@ -1994,8 +2030,11 @@ public partial class MainWindow : Window
         }
 
         _closing = true;
+        _windowClosing.Cancel();
         _dashboardTimer.Stop();
-        if (_ownsLogger && IsLoggerRunning())
+        _analyticsDebounce.Stop();
+        _analyticsJob?.Cancel();
+        if (IsOwnedLoggerRunning())
         {
             _loggerStopEvent?.Set();
         }

@@ -116,6 +116,26 @@ public sealed class ActivitySnapshotTests
     }
 
     [Test]
+    public void Recovery_preserves_the_checkpoint_even_when_it_is_ahead_of_the_restart_clock()
+    {
+        using var database = new ActivityDatabase(_path);
+        long session = database.Append(Marker(Start, "SessionStart"));
+        database.Append(Usage(Start));
+        DateTime checkpoint = Start.AddMinutes(30);
+        database.UpdateSessionCheckpoint(session, checkpoint);
+
+        Assert.That(WorkbookMinutes(_path), Is.EqualTo(30));
+        var recovered = database.RecoverIncompleteSession(Start.AddMinutes(10), TimeSpan.FromMinutes(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(recovered?.UtcTimestamp, Is.EqualTo(checkpoint));
+            Assert.That(WorkbookMinutes(_path), Is.EqualTo(30));
+            Assert.That(TimelineMinutes(database.ReadSnapshot(), Start, checkpoint), Is.EqualTo(30));
+        });
+    }
+
+    [Test]
     public void Open_usage_without_a_checkpoint_has_no_inferred_tail_in_either_view()
     {
         using var database = new ActivityDatabase(_path);

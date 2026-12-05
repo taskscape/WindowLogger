@@ -15,6 +15,12 @@ public static class ActivityCsv
     public static IEnumerable<ActivityRecord> ReadStrict(string path) =>
         ReadRecords(path, message => throw new InvalidDataException(message));
 
+    public static int Import(string source, string destination, bool replace, Action<string>? warningSink = null)
+    {
+        using var database = new ActivityDatabase(destination);
+        return database.ImportCsv(replace ? ReadStrict(source) : Read(source, warningSink), replace);
+    }
+
     private static IEnumerable<ActivityRecord> ReadRecords(string path, Action<string> reportInvalidRecord)
     {
         using var parser = new TextFieldParser(path, Encoding.UTF8, detectEncoding: true)

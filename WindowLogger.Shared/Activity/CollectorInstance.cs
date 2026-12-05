@@ -1,4 +1,6 @@
 using System.Runtime.Versioning;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace WindowLogger.Shared.Activity;
 
@@ -18,5 +20,43 @@ public static class CollectorInstance
 
         marker.Dispose();
         return null;
+    }
+
+    public static IDisposable AcquireDatabaseLease(string databasePath)
+    {
+        string fullPath = Path.GetFullPath(databasePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+        try
+        {
+            // File sharing protects the database across Windows sessions as well.
+            return new FileStream($"{fullPath}.collector-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite,
+                FileShare.None, bufferSize: 1, FileOptions.DeleteOnClose);
+        }
+        catch (IOException ex) when ((ex.HResult & 0xFFFF) is 32 or 33)
+        {
+            throw new InvalidOperationException("A collector or history change already has this database open.", ex);
+        }
+    }
+
+    public static IDisposable RegisterDatabase(string databasePath) =>
+        new EventWaitHandle(true, EventResetMode.ManualReset, GetDatabaseName(databasePath));
+
+    public static bool IsDatabaseRegistered(string databasePath)
+    {
+        if (!EventWaitHandle.TryOpenExisting(GetDatabaseName(databasePath), out EventWaitHandle? registration))
+        {
+            return false;
+        }
+        using (registration)
+        {
+            return registration.WaitOne(0);
+        }
+    }
+
+    private static string GetDatabaseName(string databasePath)
+    {
+        string normalized = Path.GetFullPath(databasePath).ToUpperInvariant();
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
+        return $@"Local\WindowLogger-Database-{Convert.ToHexString(hash)}";
     }
 }

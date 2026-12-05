@@ -145,6 +145,27 @@ public sealed class TimelineRendererTests
         Assert.That(canvas.Children.OfType<Border>().Single(), Is.SameAs(originalBar));
     }
 
+    [Test]
+    public void Dense_timelines_draw_at_most_one_short_interval_per_two_display_units()
+    {
+        const int intervalCount = 10_000;
+        const int width = 400;
+        var intervals = Enumerable.Range(0, intervalCount)
+            .Select(index => new TimelineBlock(
+                Day.AddSeconds(index), Day.AddSeconds(index + 1), "Active", "Editor", $"Title {index}", ["Work"]))
+            .ToArray();
+
+        foreach (TimelineGrouping grouping in Enum.GetValues<TimelineGrouping>())
+        {
+            Canvas canvas = Render(intervals, grouping, width);
+            var bars = canvas.Children.OfType<Border>().ToArray();
+            Assert.That(bars.Length, Is.InRange(1, width / 2));
+            Assert.That(bars.Select(Canvas.GetLeft).Select(left => Math.Floor(left / 2)).Distinct().Count(),
+                Is.EqualTo(bars.Length));
+        }
+        Assert.That(intervals.Sum(interval => interval.Minutes), Is.EqualTo(intervalCount / 60d).Within(1e-8));
+    }
+
     private static Canvas Render(IReadOnlyList<TimelineBlock> blocks, TimelineGrouping grouping, double width)
     {
         var canvas = new Canvas { Width = width, Height = TimelineRenderer.RowHeight - 2 };

@@ -66,17 +66,10 @@ public static class TimelineRenderer
             canvas.Children.Add(label);
         }
 
-        foreach (TimelineBlock block in blocks)
+        foreach (VisibleBar visible in GetBars(blocks, rangeStartUtc, rangeEndUtc, periodTicks, width))
         {
-            DateTime start = block.StartUtc < rangeStartUtc ? rangeStartUtc : block.StartUtc;
-            DateTime end = block.EndUtc > rangeEndUtc ? rangeEndUtc : block.EndUtc;
-            if (end <= start)
-            {
-                continue;
-            }
-
-            double left = (start - rangeStartUtc).Ticks / periodTicks * width;
-            double blockWidth = Math.Min(width - left, Math.Max(2, (end - start).Ticks / periodTicks * width));
+            TimelineBlock block = visible.Block;
+            double blockWidth = Math.Min(width - visible.Left, Math.Max(2, visible.Width));
             string[] names = grouping switch
             {
                 TimelineGrouping.Category => block.Categories.DefaultIfEmpty("Uncategorized").ToArray(),
@@ -112,12 +105,52 @@ public static class TimelineRenderer
                 Width = blockWidth, Height = BarHeight, Child = segments, ClipToBounds = true,
                 ToolTip = $"{block.Start:g} – {block.End:t}\n{block.Status} • {block.Application}\nCategories: {string.Join(", ", block.Categories)}\n{block.WindowTitle}"
             };
-            Canvas.SetLeft(bar, left);
+            Canvas.SetLeft(bar, visible.Left);
             Canvas.SetTop(bar, BarTop);
             canvas.Children.Add(bar);
         }
         RenderSelection(canvas, rangeStart, rangeEnd, selection);
     }
+
+    private static IEnumerable<VisibleBar> GetBars(
+        IEnumerable<TimelineBlock> blocks, DateTime rangeStart, DateTime rangeEnd, double periodTicks, double width)
+    {
+        VisibleBar? shortBar = null;
+        foreach (TimelineBlock block in blocks)
+        {
+            DateTime start = block.StartUtc;
+            DateTime end = block.EndUtc;
+            start = start < rangeStart ? rangeStart : start;
+            end = end > rangeEnd ? rangeEnd : end;
+            if (end <= start)
+            {
+                continue;
+            }
+
+            var bar = new VisibleBar(block, (start - rangeStart).Ticks / periodTicks * width,
+                (end - start).Ticks / periodTicks * width);
+            // For intervals narrower than the minimum drawable width, keep the longest one per display column.
+            if (shortBar is { } pending && (bar.Width >= 2 || Math.Floor(bar.Left / 2) != Math.Floor(pending.Left / 2)))
+            {
+                yield return pending;
+                shortBar = null;
+            }
+            if (bar.Width >= 2)
+            {
+                yield return bar;
+            }
+            else if (shortBar is null || bar.Width > shortBar.Value.Width)
+            {
+                shortBar = bar;
+            }
+        }
+        if (shortBar is { } finalBar)
+        {
+            yield return finalBar;
+        }
+    }
+
+    private readonly record struct VisibleBar(TimelineBlock Block, double Left, double Width);
 
     public static void RenderSelection(Canvas canvas, DateTime rangeStart, DateTime rangeEnd, TimelineSelection? selection)
     {

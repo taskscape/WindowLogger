@@ -3,6 +3,7 @@ using System.IO;
 using System.Windows.Controls;
 using System.Windows.Threading;
 using WindowLogger.Shared.Activity;
+using WindowLogger.Shared.IO;
 using WindowLogger.Shared.Settings;
 using Wpf = System.Windows;
 
@@ -22,7 +23,9 @@ public sealed class TrayController : IDisposable
     private Process? _loggerProcess;
     private EventWaitHandle? _loggerStopEvent;
     private CollectorPauseControl? _loggerPauseControl;
-    private bool _ownsLoggerProcess;
+    private bool _loggerReady;
+    private bool _startingLogger;
+    private readonly CancellationTokenSource _shutdown = new();
     private readonly DispatcherTimer _pauseStatusTimer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     private bool _analysisInProgress;
     private bool _changingHistory;
@@ -35,19 +38,9 @@ public sealed class TrayController : IDisposable
     private string DatabaseFile => Path.Combine(Path.GetDirectoryName(LoggerExe) ?? string.Empty, "WindowLogger.db");
     private string UserSettingsFile => Path.Combine(Path.GetDirectoryName(LoggerExe) ?? string.Empty, "WindowLogger.settings.json");
     private string ConfigFile => Path.Combine(Path.GetDirectoryName(AnalyserExe) ?? string.Empty, "appsettings.json");
-    private string ReportFile
-    {
-        get
-        {
-            UserSettings settings = UserSettingsStore.Load(UserSettingsFile);
-            string folder = string.IsNullOrWhiteSpace(settings.ReportFolder) ? AppContext.BaseDirectory : settings.ReportFolder;
-            return Path.Combine(folder, "Report.xlsx");
-        }
-    }
-
     public TrayController()
     {
-        _startLoggingItem = CreateMenuItem("Start Logging", (_, _) => StartLogger());
+        _startLoggingItem = CreateMenuItem("Start Logging", async (_, _) => await StartLoggerAsync());
         _pauseLoggingItem = CreateMenuItem("Pause Logging", (_, _) => RequestPause(paused: true));
         _resumeLoggingItem = CreateMenuItem("Resume Logging", (_, _) => RequestPause(paused: false));
         _stopLoggingItem = CreateMenuItem("Stop Logging", async (_, _) => await StopLoggerAsync());
@@ -60,7 +53,7 @@ public sealed class TrayController : IDisposable
         contextMenu.Opened += (_, _) => UpdateMenuState();
         _trayIcon = new TrayIcon("Window Logger Controller", contextMenu);
         _pauseStatusTimer.Tick += (_, _) => UpdateMenuState();
-        CheckExistingProcess();
+        UpdateMenuState();
     }
 
     private ContextMenu CreateContextMenu()
@@ -119,9 +112,10 @@ public sealed class TrayController : IDisposable
         return localPath;
     }
 
-    private void StartLogger(bool? startPaused = null)
+    private async Task StartLoggerAsync(bool? startPaused = null)
     {
-        if (_disposed || _changingHistory || _stoppingLogger || IsLoggerRunning())
+        if (_disposed || _changingHistory || _stoppingLogger || _startingLogger || IsOwnedLoggerRunning() ||
+            CollectorInstance.IsDatabaseRegistered(DatabaseFile))
         {
             return;
         }
@@ -132,6 +126,7 @@ public sealed class TrayController : IDisposable
             return;
         }
 
+        _startingLogger = true;
         try
         {
             DisposeLoggerHandles();
@@ -142,24 +137,14 @@ public sealed class TrayController : IDisposable
             _loggerStopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, stopEventName);
             _loggerPauseControl = CollectorPauseControl.Create(paused);
 
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = LoggerExe,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = Path.GetDirectoryName(LoggerExe)
-            };
-            startInfo.ArgumentList.Add(DatabaseFile);
-            startInfo.ArgumentList.Add("--stop-event");
-            startInfo.ArgumentList.Add(stopEventName);
-            startInfo.ArgumentList.Add("--pause-event");
-            startInfo.ArgumentList.Add(_loggerPauseControl.Name);
-            startInfo.ArgumentList.Add("--settings");
-            startInfo.ArgumentList.Add(UserSettingsFile);
-
+            using var startup = new CollectorStartup();
+            var startInfo = startup.CreateStartInfo(LoggerExe, DatabaseFile, UserSettingsFile, stopEventName,
+                _loggerPauseControl.Name);
             _loggerProcess = Process.Start(startInfo)
                 ?? throw new InvalidOperationException("The logger process could not be created.");
-            _ownsLoggerProcess = true;
+            UpdateMenuState();
+            await startup.WaitAsync(_loggerProcess, _shutdown.Token);
+            _loggerReady = true;
             if (paused)
             {
                 _pauseStatusTimer.Start();
@@ -169,18 +154,34 @@ public sealed class TrayController : IDisposable
                 _trayIcon.ShowBalloon("Window Logger", "Logging started.");
             }
         }
+        catch (OperationCanceledException) when (_disposed)
+        {
+        }
         catch (Exception ex)
         {
-            DisposeLoggerHandles();
-            ShowError($"Failed to start logger: {ex.Message}");
+            if (!_disposed)
+            {
+                if (IsOwnedLoggerRunning())
+                {
+                    _loggerStopEvent?.Set();
+                }
+                else
+                {
+                    DisposeLoggerHandles();
+                }
+                ShowError($"Failed to start logger: {ex.Message}");
+            }
         }
-
-        UpdateMenuState();
+        finally
+        {
+            _startingLogger = false;
+            UpdateMenuState();
+        }
     }
 
     private void RequestPause(bool paused)
     {
-        if (!_changingHistory && !_stoppingLogger && _ownsLoggerProcess && IsLoggerRunning() &&
+        if (!_changingHistory && !_stoppingLogger && _loggerReady && IsOwnedLoggerRunning() &&
             _loggerPauseControl?.TryRequestPause(paused) == true)
         {
             _pauseStatusTimer.Start();
@@ -190,7 +191,7 @@ public sealed class TrayController : IDisposable
 
     private async Task StopLoggerAsync(bool showNotification = true)
     {
-        if (_stoppingLogger || (_changingHistory && showNotification) || _loggerProcess is not { } process)
+        if (_startingLogger || _stoppingLogger || (_changingHistory && showNotification) || _loggerProcess is not { } process)
         {
             return;
         }
@@ -262,7 +263,9 @@ public sealed class TrayController : IDisposable
                 return;
             }
 
-            string reportPath = ReportFile;
+            UserSettings settings = UserSettingsStore.Load(UserSettingsFile);
+            string folder = string.IsNullOrWhiteSpace(settings.ReportFolder) ? AppContext.BaseDirectory : settings.ReportFolder;
+            string reportPath = ReportFile.CreatePath(folder, DateTime.Now);
             Directory.CreateDirectory(Path.GetDirectoryName(reportPath) ?? AppContext.BaseDirectory);
 
             var startInfo = new ProcessStartInfo
@@ -347,7 +350,7 @@ public sealed class TrayController : IDisposable
             return;
         }
 
-        if (IsLoggerRunning() && !_ownsLoggerProcess)
+        if (IsExternalLoggerRunning())
         {
             ShowError("Activity cannot be replaced because this tray instance does not own the running logger. Stop that logger first.");
             return;
@@ -377,7 +380,9 @@ public sealed class TrayController : IDisposable
 
         try
         {
-            if (await ChangeHistoryAsync(() => RunAnalyserCommandAsync(["import", dialog.FileName, DatabaseFile, "--replace"])))
+            string source = dialog.FileName;
+            string destination = DatabaseFile;
+            if (await ChangeHistoryAsync(destination, () => Task.Run(() => ActivityCsv.Import(source, destination, replace: true))))
             {
                 _trayIcon.ShowBalloon("Window Logger", "CSV activity imported successfully.");
             }
@@ -466,7 +471,7 @@ public sealed class TrayController : IDisposable
         {
             return;
         }
-        if (IsLoggerRunning() && !_ownsLoggerProcess)
+        if (IsExternalLoggerRunning())
         {
             ShowError("Activity cannot be cleared because this tray instance does not own the running logger. Stop that logger first.");
             return;
@@ -484,9 +489,10 @@ public sealed class TrayController : IDisposable
 
         try
         {
-            if (await ChangeHistoryAsync(() =>
+            string destination = DatabaseFile;
+            if (await ChangeHistoryAsync(destination, () =>
             {
-                DeleteDatabaseFiles(DatabaseFile);
+                DeleteDatabaseFiles(destination);
                 return Task.CompletedTask;
             }))
             {
@@ -499,17 +505,18 @@ public sealed class TrayController : IDisposable
         }
     }
 
-    private bool CanChangeHistory() => !_disposed && !_analysisInProgress && !_changingHistory && !_stoppingLogger;
+    private bool CanChangeHistory() => !_disposed && !_analysisInProgress && !_changingHistory &&
+        !_stoppingLogger && !_startingLogger;
 
-    private async Task<bool> ChangeHistoryAsync(Func<Task> changeHistory)
+    private async Task<bool> ChangeHistoryAsync(string databasePath, Func<Task> changeHistory)
     {
         if (!CanChangeHistory())
         {
             return false;
         }
 
-        bool wasRunning = IsLoggerRunning();
-        if (wasRunning && !_ownsLoggerProcess)
+        bool wasRunning = IsOwnedLoggerRunning();
+        if (!wasRunning && IsExternalLoggerRunning())
         {
             throw new InvalidOperationException("Stop the external logger before changing activity history.");
         }
@@ -526,7 +533,11 @@ public sealed class TrayController : IDisposable
                     await StopLoggerAsync(showNotification: false);
                     stopped = true;
                 }
-            }, CollectorInstance.TryAcquire, changeHistory);
+            }, CollectorInstance.TryAcquire, async () =>
+            {
+                using IDisposable lease = CollectorInstance.AcquireDatabaseLease(databasePath);
+                await changeHistory();
+            });
             return !_disposed;
         }
         finally
@@ -534,7 +545,7 @@ public sealed class TrayController : IDisposable
             _changingHistory = false;
             if (stopped)
             {
-                StartLogger(startPaused: wasPaused);
+                await StartLoggerAsync(startPaused: wasPaused);
             }
             UpdateMenuState();
         }
@@ -549,24 +560,9 @@ public sealed class TrayController : IDisposable
         await changeHistory();
     }
 
-    private void CheckExistingProcess()
-    {
-        Process[] existing = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(LoggerExe));
-        if (existing.Length > 0)
-        {
-            _loggerProcess = existing[0];
-            _ownsLoggerProcess = false;
-        }
+    private bool IsExternalLoggerRunning() => !IsOwnedLoggerRunning() && CollectorInstance.IsDatabaseRegistered(DatabaseFile);
 
-        foreach (Process process in existing.Skip(1))
-        {
-            process.Dispose();
-        }
-
-        UpdateMenuState();
-    }
-
-    private bool IsLoggerRunning()
+    private bool IsOwnedLoggerRunning()
     {
         if (_loggerProcess is null)
         {
@@ -589,20 +585,21 @@ public sealed class TrayController : IDisposable
         {
             return;
         }
-        bool isRunning = IsLoggerRunning();
-        bool owned = isRunning && _ownsLoggerProcess;
-        bool trackingBusy = _stoppingLogger || _changingHistory;
+        bool owned = IsOwnedLoggerRunning();
+        bool external = !owned && CollectorInstance.IsDatabaseRegistered(DatabaseFile);
+        bool trackingBusy = _startingLogger || _stoppingLogger || _changingHistory;
         CollectorPauseState pauseState = _loggerPauseControl?.State ?? CollectorPauseState.Tracking;
         bool pending = owned && pauseState is CollectorPauseState.Pausing or CollectorPauseState.Resuming;
-        _startLoggingItem.IsEnabled = !isRunning && !trackingBusy;
-        _stopLoggingItem.IsEnabled = isRunning && !trackingBusy;
-        _pauseLoggingItem.IsEnabled = owned && !trackingBusy && pauseState == CollectorPauseState.Tracking;
-        _resumeLoggingItem.IsEnabled = owned && !trackingBusy && pauseState == CollectorPauseState.Paused;
+        _startLoggingItem.Header = _startingLogger ? "Starting…" : external ? "Logging (external)" : "Start Logging";
+        _startLoggingItem.IsEnabled = !owned && !external && !trackingBusy;
+        _stopLoggingItem.IsEnabled = owned && !trackingBusy;
+        _pauseLoggingItem.IsEnabled = owned && _loggerReady && !trackingBusy && pauseState == CollectorPauseState.Tracking;
+        _resumeLoggingItem.IsEnabled = owned && _loggerReady && !trackingBusy && pauseState == CollectorPauseState.Paused;
         _pauseLoggingItem.Header = owned && pauseState == CollectorPauseState.Pausing ? "Pausing…" : "Pause Logging";
         _resumeLoggingItem.Header = owned && pauseState == CollectorPauseState.Resuming ? "Resuming…" : "Resume Logging";
         _generateReportItem.IsEnabled = !_analysisInProgress && !_changingHistory;
         _exportDataItem.IsEnabled = _generateReportItem.IsEnabled && File.Exists(DatabaseFile);
-        _importDataItem.IsEnabled = CanChangeHistory() && (!isRunning || owned);
+        _importDataItem.IsEnabled = CanChangeHistory() && !external;
         _clearDataItem.IsEnabled = _importDataItem.IsEnabled;
 
         if (!pending && _pauseStatusTimer.IsEnabled)
@@ -639,7 +636,7 @@ public sealed class TrayController : IDisposable
         _pauseStatusTimer.Stop();
         _loggerPauseControl?.Dispose();
         _loggerPauseControl = null;
-        _ownsLoggerProcess = false;
+        _loggerReady = false;
     }
 
     public void Dispose()
@@ -650,7 +647,8 @@ public sealed class TrayController : IDisposable
         }
 
         _disposed = true;
-        if (_ownsLoggerProcess && IsLoggerRunning())
+        _shutdown.Cancel();
+        if (IsOwnedLoggerRunning())
         {
             _loggerStopEvent?.Set();
         }

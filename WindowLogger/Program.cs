@@ -33,30 +33,37 @@ internal static class Program
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
-    private static void Main(string[] args)
+    private static int Main(string[] args)
     {
-        using IDisposable? collectorInstance = CollectorInstance.TryAcquire();
-        if (collectorInstance is null)
+        try
         {
-            Console.Error.WriteLine("Another WindowLogger collector or history change is already running.");
-            return;
+            Run(args);
+            return 0;
         }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Collector failed: {ex.Message}");
+            return 2;
+        }
+    }
 
-        Console.WriteLine("Active window logger started.");
+    private static void Run(string[] args)
+    {
+        using IDisposable collectorInstance = CollectorInstance.TryAcquire()
+            ?? throw new InvalidOperationException("Another WindowLogger collector or history change is already running.");
 
         string logPath = args.Length > 0 && !args[0].StartsWith("--", StringComparison.Ordinal)
             ? args[0]
             : Path.Combine(AppContext.BaseDirectory, DatabaseFileName);
 
-        string? logDirectory = Path.GetDirectoryName(Path.GetFullPath(logPath));
-        if (!string.IsNullOrEmpty(logDirectory))
-        {
-            Directory.CreateDirectory(logDirectory);
-        }
-
-        _database = new ActivityDatabase(logPath);
-        MigrateLegacyCsv(logPath);
+        using EventWaitHandle? stopEvent = OpenEvent(args, "--stop-event");
+        using EventWaitHandle? readyEvent = OpenEvent(args, "--ready-event");
+        using CollectorPauseControl? pauseControl = OpenPauseControl(args);
         UserSettings settings = LoadUserSettings(args);
+        using IDisposable databaseLease = CollectorInstance.AcquireDatabaseLease(logPath);
+        using var database = new ActivityDatabase(logPath);
+        _database = database;
+        MigrateLegacyCsv(logPath);
         _pollInterval = TimeSpan.FromMilliseconds(settings.PollingIntervalMilliseconds);
         _inactivityThreshold = TimeSpan.FromSeconds(settings.InactivityThresholdSeconds);
         _storeWindowTitles = settings.StoreWindowTitles;
@@ -73,46 +80,39 @@ internal static class Program
             : null;
         retention?.RunIfDue();
 
-        using CollectorPauseControl? pauseControl = OpenPauseControl(args);
+        using IDisposable registration = CollectorInstance.RegisterDatabase(logPath);
         using var cancellation = new CancellationTokenSource();
-        Console.CancelKeyPress += (_, e) =>
+        ConsoleCancelEventHandler handleCancel = (_, e) =>
         {
             e.Cancel = true;
             cancellation.Cancel();
         };
-
-        Task pollingTask = Task.Run(() => Poll(
-            pauseControl, settings.StartTrackingPaused, _pollInterval, CaptureWindow, EndSession, cancellation.Token,
-            retention is null ? null : retention.RunIfDue));
-
+        Console.CancelKeyPress += handleCancel;
         try
         {
-            WaitForShutdown(args, cancellation.Token);
-        }
-        finally
-        {
-            cancellation.Cancel();
+            if (stopEvent?.WaitOne(0) == true)
+            {
+                return;
+            }
+            Console.WriteLine("Active window logger started.");
+            Task pollingTask = Task.Run(() => Poll(
+                pauseControl, settings.StartTrackingPaused, _pollInterval, CaptureWindow, EndSession, cancellation.Token,
+                retention is null ? null : retention.RunIfDue));
             try
             {
-                pollingTask.GetAwaiter().GetResult();
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected during normal shutdown.
-            }
-
-            try
-            {
-                EndSession();
+                readyEvent?.Set();
+                WaitForShutdown(stopEvent, cancellation.Token);
             }
             finally
             {
-                lock (LogLock)
-                {
-                    _database?.Dispose();
-                    _database = null;
-                }
+                cancellation.Cancel();
+                pollingTask.GetAwaiter().GetResult();
+                EndSession();
             }
+        }
+        finally
+        {
+            Console.CancelKeyPress -= handleCancel;
         }
     }
 
@@ -123,7 +123,14 @@ internal static class Program
         string path = optionIndex >= 0 && optionIndex + 1 < args.Length
             ? args[optionIndex + 1]
             : Path.Combine(AppContext.BaseDirectory, "WindowLogger.settings.json");
-        return UserSettingsStore.Load(path);
+        try
+        {
+            return UserSettingsStore.Load(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            throw new InvalidDataException($"Could not load tracking settings from '{path}': {ex.Message}", ex);
+        }
     }
 
     private static CollectorPauseControl? OpenPauseControl(string[] args)
@@ -136,22 +143,41 @@ internal static class Program
             : null;
     }
 
-    private static void WaitForShutdown(string[] args, CancellationToken cancellationToken)
+    private static EventWaitHandle? OpenEvent(string[] args, string option)
     {
         int eventOptionIndex = Array.FindIndex(args, arg =>
-            string.Equals(arg, "--stop-event", StringComparison.OrdinalIgnoreCase));
+            string.Equals(arg, option, StringComparison.OrdinalIgnoreCase));
+        return eventOptionIndex >= 0 && eventOptionIndex + 1 < args.Length
+            ? EventWaitHandle.OpenExisting(args[eventOptionIndex + 1])
+            : null;
+    }
 
-        if (eventOptionIndex >= 0 && eventOptionIndex + 1 < args.Length)
+    private static void WaitForShutdown(EventWaitHandle? stopEvent, CancellationToken cancellationToken)
+    {
+        if (stopEvent is not null)
         {
-            using EventWaitHandle stopEvent = EventWaitHandle.OpenExisting(args[eventOptionIndex + 1]);
             WaitHandle.WaitAny([stopEvent, cancellationToken.WaitHandle]);
             return;
         }
 
+        if (Console.IsInputRedirected)
+        {
+            cancellationToken.WaitHandle.WaitOne();
+            return;
+        }
         Console.WriteLine("Press Enter to exit...");
-        Task inputTask = Task.Run(Console.ReadLine);
+        WaitForConsoleShutdown(Console.ReadLine, cancellationToken);
+    }
+
+    internal static void WaitForConsoleShutdown(Func<string?> readLine, CancellationToken cancellationToken)
+    {
+        Task<string?> inputTask = Task.Run(readLine);
         Task cancellationTask = Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
-        Task.WhenAny(inputTask, cancellationTask).GetAwaiter().GetResult();
+        if (Task.WhenAny(inputTask, cancellationTask).GetAwaiter().GetResult() == inputTask &&
+            inputTask.GetAwaiter().GetResult() is null)
+        {
+            cancellationToken.WaitHandle.WaitOne();
+        }
     }
 
     internal static void Poll(

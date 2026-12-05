@@ -1,6 +1,72 @@
 # WindowLogger reliability findings
 
-## Current review
+## Fixes for the ten findings from the review of `b4298a3`
+
+### P2 · Fixed · Restart recovery discarded confirmed activity after a backward clock change
+
+Recovery closes an interrupted session at its confirmed checkpoint or latest stored activity, whichever is later. The wall-clock cap applies only when estimating an end without a checkpoint. [Recovery calculation](WindowLogger.Shared/Activity/ActivityDatabase.cs#L408)
+
+A regression recovered a 09:30 UTC checkpoint after a restart at 09:10 UTC. Both the timeline and workbook retained all 30 confirmed minutes. [Rollback regression](WindowLogger.Tests/ActivitySnapshotTests.cs#L119)
+
+### P2 · Fixed · CLI replacement left a running collector attached to a deleted session
+
+On Windows, CLI import acquires the collector reservation and an exclusive lease beside the destination database before changing history. The file lease applies across Windows sessions. The tray holds both locks while it imports in-process or clears the database. [CLI import](WindowAnalyser/Program.cs#L89) · [Database lease](WindowLogger.Shared/Activity/CollectorInstance.cs#L25) · [Tray history changes](WindowLoggerTray/TrayController.cs#L511)
+
+Separate CLI cases held the named reservation and the file lease. Both rejected replacement, preserved the existing rows, and allowed the live session checkpoint to advance. Replacement succeeded after release. The file-lease case used a separate analyser process with the named reservation available. [Replacement regression](WindowLogger.Tests/AnalyserCliTests.cs#L182)
+
+### P2 · Fixed · Appending overlapping backups silently dropped time from reports
+
+The default import checks existing and incoming activity spans inside the insertion transaction. A conflict rolls back the incoming rows. Shared boundary timestamps are also rejected because timestamp and row-ID ordering can place one session's end after another session's start. [Overlap validation](WindowLogger.Shared/Activity/ActivityDatabase.cs#L261)
+
+CLI cases rejected a partial overlap and a shared boundary and verified the original history in both cases. Disjoint appends succeeded for sessions earlier and later than the existing history. [Append regressions](WindowLogger.Tests/AnalyserCliTests.cs#L222)
+
+### P2 · Fixed · A malformed settings file left tracking stopped after the GUI offered defaults
+
+The Control Center shows editable defaults and waits for the user to save them before enabling tracking. Both desktop controllers wait for the collector's ready signal and surface its startup error if it exits early. The collector loads settings before opening or migrating the history database. [Control Center recovery](WindowLoggerConfigGui/MainWindow.xaml.cs#L167) · [Desktop startup handshake](WindowLogger.Shared/Activity/CollectorStartup.cs#L39) · [Collector startup](WindowLogger/Program.cs#L50)
+
+A Windows process test launched the collector via the desktop handshake with malformed JSON. The caller received the settings error, the child exited with code 2, the settings remained intact, and no database or collector registration was created. Control Center button behavior was checked in source. [Startup regression](WindowLogger.Tests/CollectorStartupTests.cs#L10)
+
+### P2 · Fixed · An unattended collector exited successfully when standard input closed
+
+Redirected standard input leaves the collector waiting for cancellation. At an interactive console, Enter still stops it and end-of-file leaves it waiting. A controller can still signal its stop event. [Shutdown wait](WindowLogger/Program.cs#L155)
+
+A Windows process test closed standard input before startup completed and verified that the collector became ready and stayed running. A separate test supplied Enter and end-of-file to the console wait function and verified the cancellation path. [Unattended regression](WindowLogger.Tests/CollectorStartupTests.cs#L48) · [Console regression](WindowLogger.Tests/CollectorStartupTests.cs#L94)
+
+### P2 · Fixed · The tray could forcibly stop a collector from another copy
+
+The collector registers its normalized database path within its Windows session. Both controllers use that registration for external status. Stop controls and the forced-stop fallback use only the child process the controller launched. [Registration](WindowLogger.Shared/Activity/CollectorInstance.cs#L41) · [Tray stop guard](WindowLoggerTray/TrayController.cs#L192) · [Control Center stop guard](WindowLoggerConfigGui/MainWindow.xaml.cs#L408)
+
+A real child registered its own database through startup, left a different path unregistered, and released its registration on exit. Source inspection verified both desktop Stop actions use the owned child handle. [Registration regression](WindowLogger.Tests/CollectorStartupTests.cs#L48)
+
+### P2 · Fixed · A busy monthly timeline could freeze the Control Center
+
+The Control Center reads, classifies, and filters analytics on a worker. It debounces filter changes, reuses results for unchanged rules, and cancels superseded requests. The renderer selects a representative short interval per display column while the snapshot retains every interval for totals and selection. [Background refresh](WindowLoggerConfigGui/MainWindow.xaml.cs#L648) · [Snapshot reuse](WindowLoggerConfigGui/DashboardDataSource.cs#L17) · [Visual sampling](WindowLoggerConfigGui/TimelineRenderer.cs#L115)
+
+Tests verified cached filtering, rule-change invalidation, cancellation, and the number of WPF bars in a dense timeline. A separate Windows benchmark loaded 25,000 synthetic intervals and preserved all 25,000 minutes. The worker completed in about 2.2 seconds while a dispatcher timer fired 67 times. The three 1,200-unit canvases created 1,011 bars and rendered in about 0.3 seconds. A cached search took about 2 milliseconds on the review machine. [Snapshot regressions](WindowLogger.Tests/DashboardDataSourceTests.cs#L9) · [Renderer regression](WindowLogger.Tests/TimelineRendererTests.cs#L149)
+
+### P3 · Fixed · A transient executable lookup failure kept a window classified as unknown
+
+Capture retries unresolved executable names at five-second intervals. A successful retry records the resolved identity even if the foreground window, caption, and activity status are unchanged. [Lookup and transitions](WindowLogger/WindowCaptureState.cs#L19)
+
+A regression forced the initial lookup to fail, then verified the retry recorded `Editor.exe` for the same window and subsequent polls reused it. [Executable retry regression](WindowLogger.Tests/WindowCaptureStateTests.cs#L10)
+
+### P3 · Fixed · The tray could not create another report while its previous report was open
+
+The tray and Control Center share the same unique workbook naming function. Each request writes a separate file in the configured report folder. [Tray report path](WindowLoggerTray/TrayController.cs#L268) · [Shared report naming](WindowLogger.Shared/IO/ReportFile.cs#L5)
+
+A Windows CLI test held the first workbook open without delete sharing, wrote a second report using the same request timestamp, and opened it to verify the activity total. [Open workbook regression](WindowLogger.Tests/AnalyserCliTests.cs#L257)
+
+### P3 · Fixed · An interrupted rules save could truncate the configuration file
+
+**Save** and **Save As** now stage the complete rules JSON beside the destination and atomically replace it. [Rules save](WindowLoggerConfigGui/MainWindow.xaml.cs#L1463) · [Rules JSON writer](WindowLogger.Shared/ConfigurationModels.cs#L110)
+
+A regression prevented publication after staging began. The previous configuration remained readable, the staging file was cleaned up, and a later save succeeded. [Interrupted publication regression](WindowLogger.Tests/ConfigurationLoaderTests.cs#L9)
+
+### Release build and tests
+
+The Windows Release solution build completed with zero warnings and zero errors. All 96 tests passed, including 16 new regression cases. Roslyn reported zero compiler or analyzer warnings and errors across the six projects.
+
+## Review of `1a20e29`
 
 All eight findings from the review of commit `1a20e29` are fixed.
 

@@ -5,10 +5,10 @@ namespace WindowLogger.Tests;
 public sealed class TrayHistoryTests
 {
     [Test]
-    public void History_change_is_skipped_when_stopping_the_collector_fails()
+    public async Task History_change_is_skipped_when_stopping_the_collector_fails()
     {
         bool changed = false;
-        Assert.ThrowsAsync<TimeoutException>(() => TrayController.RunWithCollectorStoppedAsync(
+        await Assert.ThrowsAsync<TimeoutException>(() => TrayController.RunWithCollectorStoppedAsync(
             () => Task.FromException(new TimeoutException()),
             () => new CollectorReservation(),
             () => { changed = true; return Task.CompletedTask; }));
@@ -16,10 +16,10 @@ public sealed class TrayHistoryTests
     }
 
     [Test]
-    public void History_change_is_skipped_when_another_collector_has_started()
+    public async Task History_change_is_skipped_when_another_collector_has_started()
     {
         bool changed = false;
-        Assert.ThrowsAsync<InvalidOperationException>(() => TrayController.RunWithCollectorStoppedAsync(
+        await Assert.ThrowsAsync<InvalidOperationException>(() => TrayController.RunWithCollectorStoppedAsync(
             () => Task.CompletedTask,
             () => null,
             () => { changed = true; return Task.CompletedTask; }));
@@ -27,7 +27,7 @@ public sealed class TrayHistoryTests
     }
 
     [Test]
-    public void Collector_reservation_spans_the_asynchronous_history_change_and_is_released_after_failure()
+    public async Task Collector_reservation_spans_the_asynchronous_history_change_and_is_released_after_failure()
     {
         var reservation = new CollectorReservation();
         var finishChange = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -36,7 +36,7 @@ public sealed class TrayHistoryTests
 
         Assert.That(reservation.Disposed, Is.False);
         finishChange.SetException(new IOException("Import failed."));
-        Assert.ThrowsAsync<IOException>(() => change);
+        await Assert.ThrowsAsync<IOException>(() => change);
         Assert.That(reservation.Disposed, Is.True);
     }
 

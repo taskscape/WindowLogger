@@ -1,4 +1,5 @@
 using System.Text.Json;
+using WindowLogger.Shared.IO;
 
 namespace WindowLogger.Shared.Configuration;
 
@@ -104,5 +105,11 @@ public static class AppSettingsJson
     {
         settings.Normalize();
         return JsonSerializer.Serialize(settings, WriteOptions);
+    }
+
+    public static void Save(string path, AppSettings settings)
+    {
+        string json = Serialize(settings);
+        AtomicFile.Write(path, temporary => File.WriteAllText(temporary, json));
     }
 }

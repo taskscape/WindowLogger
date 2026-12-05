@@ -7,6 +7,27 @@ public sealed class WindowCaptureStateTests
     private static readonly WindowInfo Browser = new("Browser", 2);
 
     [Test]
+    public void A_transient_executable_lookup_is_retried_without_requiring_a_window_change()
+    {
+        var capture = new WindowCaptureState();
+        int lookups = 0;
+        var writes = new List<(DateTime At, string Executable)>();
+        string Lookup(uint _) => ++lookups == 1 ? "unknown" : "Editor.exe";
+        void Write(DateTime at, string title, string executable, string status) => writes.Add((at, executable));
+
+        capture.Observe(Start, false, Editor, Lookup, Write);
+        capture.Observe(Start.AddSeconds(1), false, Editor, Lookup, Write);
+        capture.Observe(Start.AddSeconds(5), false, Editor, Lookup, Write);
+        capture.Observe(Start.AddSeconds(10), false, Editor, Lookup, Write);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(lookups, Is.EqualTo(2));
+            Assert.That(writes, Is.EqualTo(new[] { (Start, "unknown"), (Start.AddSeconds(5), "Editor.exe") }));
+        });
+    }
+
+    [Test]
     public void A_failed_write_is_retried_at_its_original_time_before_the_next_window()
     {
         var capture = new WindowCaptureState();

@@ -40,7 +40,6 @@ public sealed class DashboardSnapshot
 
 public static class DashboardAnalytics
 {
-    private static readonly RuleEvaluationEngine RuleEvaluator = new();
     public static DashboardSnapshot Build(
         IEnumerable<ActivityRecord> currentRecords,
         IEnumerable<ActivityRecord> previousRecords,
@@ -52,14 +51,54 @@ public static class DashboardAnalytics
         string? search = null,
         string? status = null)
     {
-        settings.Normalize();
-        List<TimelineBlock> current = BuildTimeline(currentRecords, settings, rangeStart, rangeEnd);
-        List<TimelineBlock> previous = BuildTimeline(previousRecords, settings, previousStart, previousEnd);
-        current = ApplyFilters(current, search, status);
-        previous = ApplyFilters(previous, search, status);
-
-        return CreateSnapshot(current, previous);
+        var classifier = new Classifier(settings);
+        return CreateSnapshot(
+            ApplyFilters(BuildTimeline(currentRecords, classifier, rangeStart, rangeEnd, default), search, status),
+            ApplyFilters(BuildTimeline(previousRecords, classifier, previousStart, previousEnd, default), search, status));
     }
+
+    public static DashboardSnapshot Filter(DashboardSnapshot snapshot, string? search, string? status) =>
+        string.IsNullOrWhiteSpace(search) && (string.IsNullOrWhiteSpace(status) || status == "All")
+            ? snapshot
+            : CreateSnapshot(ApplyFilters(snapshot.Timeline, search, status), ApplyFilters(snapshot.PreviousTimeline, search, status));
+
+    public sealed class Classifier
+    {
+        private readonly AppSettings _settings;
+        private readonly RuleEvaluationEngine _evaluator = new();
+        private readonly Dictionary<string, Classification> _classifications = new(StringComparer.Ordinal);
+
+        public Classifier(AppSettings settings)
+        {
+            settings.Normalize();
+            _settings = settings;
+        }
+
+        public DashboardSnapshot BuildSnapshot(
+            IEnumerable<ActivityRecord> currentRecords, IEnumerable<ActivityRecord> previousRecords,
+            DateTime start, DateTime end, DateTime previousStart, DateTime previousEnd, CancellationToken cancellationToken) =>
+            CreateSnapshot(
+                BuildTimeline(currentRecords, this, start, end, cancellationToken),
+                BuildTimeline(previousRecords, this, previousStart, previousEnd, cancellationToken));
+
+        internal Classification Classify(string title)
+        {
+            if (!_classifications.TryGetValue(title, out Classification result))
+            {
+                var evaluation = _evaluator.EvaluateCapturedValue(title, _settings);
+                result = new Classification(evaluation.IsExcluded, evaluation.MatchedApplication ?? "Unmatched",
+                    evaluation.Categories.DefaultIfEmpty("Uncategorized").ToArray());
+                if (_classifications.Count >= 100_000)
+                {
+                    _classifications.Clear();
+                }
+                _classifications.Add(title, result);
+            }
+            return result;
+        }
+    }
+
+    internal readonly record struct Classification(bool Excluded, string Application, IReadOnlyList<string> Categories);
 
     public static DashboardSnapshot SelectTimeRange(
         DashboardSnapshot snapshot,
@@ -99,28 +138,29 @@ public static class DashboardAnalytics
 
     private static List<TimelineBlock> BuildTimeline(
         IEnumerable<ActivityRecord> records,
-        AppSettings settings,
+        Classifier classifier,
         DateTime rangeStart,
-        DateTime rangeEnd)
+        DateTime rangeEnd,
+        CancellationToken cancellationToken)
     {
         var blocks = new List<TimelineBlock>();
-        var evaluations = new Dictionary<string, RuleEvaluationResult>(StringComparer.Ordinal);
         DateTime rangeStartUtc = rangeStart.ToUniversalTime();
         DateTime rangeEndUtc = rangeEnd.ToUniversalTime();
         ActivityRecord? currentUsage = null;
         foreach (ActivityRecord record in records)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             switch (record.Kind)
             {
                 case ActivityRecordKind.SessionStart:
                     currentUsage = null;
                     break;
                 case ActivityRecordKind.SessionEnd:
-                    AddBlock(currentUsage, record.UtcTimestamp, settings, rangeStartUtc, rangeEndUtc, blocks, evaluations);
+                    AddBlock(currentUsage, record.UtcTimestamp, classifier, rangeStartUtc, rangeEndUtc, blocks);
                     currentUsage = null;
                     break;
                 case ActivityRecordKind.Usage:
-                    AddBlock(currentUsage, record.UtcTimestamp, settings, rangeStartUtc, rangeEndUtc, blocks, evaluations);
+                    AddBlock(currentUsage, record.UtcTimestamp, classifier, rangeStartUtc, rangeEndUtc, blocks);
                     currentUsage = record;
                     break;
             }
@@ -131,11 +171,10 @@ public static class DashboardAnalytics
     private static void AddBlock(
         ActivityRecord? usage,
         DateTime eventEnd,
-        AppSettings settings,
+        Classifier classifier,
         DateTime rangeStart,
         DateTime rangeEnd,
-        ICollection<TimelineBlock> blocks,
-        IDictionary<string, RuleEvaluationResult> evaluations)
+        ICollection<TimelineBlock> blocks)
     {
         if (usage is null)
         {
@@ -148,18 +187,13 @@ public static class DashboardAnalytics
             return;
         }
 
-        if (!evaluations.TryGetValue(usage.WindowTitle, out RuleEvaluationResult? evaluation))
-        {
-            evaluation = RuleEvaluator.EvaluateCapturedValue(usage.WindowTitle, settings);
-            evaluations.Add(usage.WindowTitle, evaluation);
-        }
-        if (evaluation.IsExcluded)
+        Classification classification = classifier.Classify(usage.WindowTitle);
+        if (classification.Excluded)
         {
             return;
         }
-        string application = evaluation.MatchedApplication ?? "Unmatched";
-        string[] categories = evaluation.Categories.DefaultIfEmpty("Uncategorized").ToArray();
-        blocks.Add(new TimelineBlock(start.ToLocalTime(), end.ToLocalTime(), usage.Status, application, usage.WindowTitle, categories));
+        blocks.Add(new TimelineBlock(start.ToLocalTime(), end.ToLocalTime(), usage.Status, classification.Application,
+            usage.WindowTitle, classification.Categories));
     }
 
     private static List<TimelineBlock> ApplyFilters(
