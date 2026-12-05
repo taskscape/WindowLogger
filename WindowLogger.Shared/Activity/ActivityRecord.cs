@@ -13,6 +13,13 @@ public sealed record ActivityRecord(
     string Status,
     ActivityRecordKind Kind)
 {
+    public DateTime UtcTimestamp => Timestamp.ToUniversalTime();
+
+    public static ActivityRecord Create(DateTimeOffset timestamp, string windowTitle, string status) =>
+        Create(timestamp.LocalDateTime, windowTitle, status);
+
+    public ActivityRecord AtUtc(DateTime timestamp) => this with { Timestamp = timestamp.ToLocalTime() };
+
     public static ActivityRecord Create(DateTime timestamp, string windowTitle, string status)
     {
         string normalizedStatus = status.Trim() switch

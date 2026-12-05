@@ -465,7 +465,7 @@
                         <CheckBox x:Name="StartPausedCheck" Grid.Row="6" Grid.ColumnSpan="2" Margin="0,8" Content="Start tracking paused" />
                         <CheckBox x:Name="StartTrackingOnLaunchCheck" Grid.Row="7" Grid.ColumnSpan="2" Margin="0,8" Content="Start tracking when the control center opens" />
                         <CheckBox x:Name="LaunchAtStartupCheck" Grid.Row="8" Grid.ColumnSpan="2" Margin="0,8" Content="Launch WindowLogger Control Center when I sign in" />
-                        <Button Grid.Row="9" Grid.ColumnSpan="2" Margin="0,16,0,0" Padding="18,7" HorizontalAlignment="Left" Click="SaveUserSettings_Click" Content="Save Privacy &amp; Settings" />
+                        <Button x:Name="SaveUserSettingsButton" Grid.Row="9" Grid.ColumnSpan="2" Margin="0,16,0,0" Padding="18,7" HorizontalAlignment="Left" Click="SaveUserSettings_Click" Content="Save Privacy &amp; Settings" />
                     </Grid>
                 </ScrollViewer>
             </TabItem>

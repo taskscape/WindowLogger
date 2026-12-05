@@ -31,11 +31,11 @@ public sealed class AnalysisEngine
 
         foreach (LogEvent logEvent in events)
         {
-            if (previousTimestamp.HasValue && logEvent.Timestamp < previousTimestamp.Value)
+            if (previousTimestamp.HasValue && logEvent.UtcTimestamp < previousTimestamp.Value)
             {
                 throw new InvalidDataException("Log records must be ordered chronologically.");
             }
-            previousTimestamp = logEvent.Timestamp;
+            previousTimestamp = logEvent.UtcTimestamp;
 
             switch (logEvent.Kind)
             {
@@ -46,7 +46,7 @@ public sealed class AnalysisEngine
                 case LogEventKind.SessionEnd:
                     if (currentUsage is not null)
                     {
-                        AddInterval(currentUsage, logEvent.Timestamp);
+                        AddInterval(currentUsage, logEvent.UtcTimestamp);
                     }
                     currentUsage = null;
                     break;
@@ -54,7 +54,7 @@ public sealed class AnalysisEngine
                 case LogEventKind.Usage:
                     if (currentUsage is not null)
                     {
-                        AddInterval(currentUsage, logEvent.Timestamp);
+                        AddInterval(currentUsage, logEvent.UtcTimestamp);
                     }
                     currentUsage = logEvent;
                     break;
@@ -81,18 +81,19 @@ public sealed class AnalysisEngine
     private void AddInterval(LogEvent source, DateTime end)
     {
         RuleEvaluationResult evaluation = Evaluate(source.WindowTitle);
-        if (end <= source.Timestamp || evaluation.IsExcluded)
+        if (end <= source.UtcTimestamp || evaluation.IsExcluded)
         {
             return;
         }
 
-        DateTime segmentStart = source.Timestamp;
+        DateTime segmentStart = source.UtcTimestamp;
+        DateTime finalDate = end.ToLocalTime().Date;
         while (segmentStart < end)
         {
-            DateTime segmentEnd = segmentStart.Date < end.Date
-                ? segmentStart.Date.AddDays(1)
-                : end;
-            AddSegment(source, evaluation, segmentStart, segmentEnd - segmentStart);
+            DateTime date = segmentStart.ToLocalTime().Date;
+            DateTime nextMidnight = date < finalDate ? date.AddDays(1).ToUniversalTime() : end;
+            DateTime segmentEnd = nextMidnight > segmentStart && nextMidnight < end ? nextMidnight : end;
+            AddSegment(source, evaluation, date, segmentEnd - segmentStart);
             segmentStart = segmentEnd;
         }
     }
@@ -100,11 +101,11 @@ public sealed class AnalysisEngine
     private void AddSegment(
         LogEvent source,
         RuleEvaluationResult evaluation,
-        DateTime segmentStart,
+        DateTime date,
         TimeSpan duration)
     {
         Add(_windows, new DailyWindowKey(
-            segmentStart.Date,
+            date,
             ExtractAppName(source.WindowTitle),
             source.Status), duration);
 

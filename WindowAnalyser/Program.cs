@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using WindowLogger.Shared.Activity;
 using WindowLogger.Shared.Configuration;
 
@@ -31,14 +32,23 @@ internal static class Program
 
     private static int GenerateReport(string[] args)
     {
-        if (args.Length != 2)
+        if (args.Length != 2 && (args.Length != 4 || !args[2].Equals("--config", StringComparison.OrdinalIgnoreCase)))
         {
             PrintUsage();
             return 1;
         }
 
-        string settingsPath = Path.Combine(AppContext.BaseDirectory, "appsettings.json");
-        AppSettings settings = ConfigurationLoader.Load(settingsPath);
+        string settingsPath = args.Length == 4 ? args[3] : Path.Combine(AppContext.BaseDirectory, "appsettings.json");
+        AppSettings settings;
+        if (settingsPath == "-")
+        {
+            Console.InputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+            settings = AppSettingsJson.Deserialize(Console.In.ReadToEnd());
+        }
+        else
+        {
+            settings = ConfigurationLoader.Load(settingsPath);
+        }
         IEnumerable<LogEvent> events = IsDatabasePath(args[0])
             ? new SqliteLogReader().Read(args[0])
             : new CsvLogReader(Console.Error.WriteLine).Read(args[0]);
@@ -60,7 +70,7 @@ internal static class Program
 
         (DateTime? from, DateTime? to) = ParseDateRange(args, 3);
         using var database = new ActivityDatabase(args[1], readOnly: true);
-        ActivityCsv.Write(args[2], database.Read(from, to));
+        ActivityCsv.Write(args[2], database.ReadSnapshot(from, to));
         Console.WriteLine($"CSV export saved to {args[2]}");
         return 0;
     }
@@ -76,7 +86,10 @@ internal static class Program
 
         bool replace = args.Length == 4;
         using var database = new ActivityDatabase(args[2]);
-        int count = database.Import(ActivityCsv.Read(args[1], Console.Error.WriteLine), replace);
+        IEnumerable<ActivityRecord> records = replace
+            ? ActivityCsv.ReadStrict(args[1])
+            : ActivityCsv.Read(args[1], Console.Error.WriteLine);
+        int count = database.Import(records, replace);
         Console.WriteLine($"Imported {count} records into {args[2]}.");
         return 0;
     }
@@ -92,7 +105,8 @@ internal static class Program
                 throw new ArgumentException($"Missing value for {args[index]}.");
             }
 
-            DateTime value = DateTime.Parse(args[index + 1], CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces);
+            DateTime value = DateTimeOffset.Parse(args[index + 1], CultureInfo.InvariantCulture,
+                DateTimeStyles.AllowWhiteSpaces).UtcDateTime;
             if (args[index].Equals("--from", StringComparison.OrdinalIgnoreCase))
             {
                 from = value;
@@ -123,7 +137,7 @@ internal static class Program
     private static void PrintUsage()
     {
         Console.Error.WriteLine("Usage:");
-        Console.Error.WriteLine("  WindowAnalyser.exe <input.db|input.csv> <output.xlsx>");
+        Console.Error.WriteLine("  WindowAnalyser.exe <input.db|input.csv> <output.xlsx> [--config <path|->]");
         Console.Error.WriteLine("  WindowAnalyser.exe export <input.db> <output.csv> [--from <date>] [--to <exclusive-date>]");
         Console.Error.WriteLine("  WindowAnalyser.exe import <input.csv> <output.db> [--replace]");
     }

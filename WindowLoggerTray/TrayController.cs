@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.IO;
 using System.Windows.Controls;
+using System.Windows.Threading;
+using WindowLogger.Shared.Activity;
 using WindowLogger.Shared.Settings;
 using Wpf = System.Windows;
 
@@ -18,9 +20,9 @@ public sealed class TrayController : IDisposable
     private readonly MenuItem _importDataItem;
     private Process? _loggerProcess;
     private EventWaitHandle? _loggerStopEvent;
-    private EventWaitHandle? _loggerPauseEvent;
+    private CollectorPauseControl? _loggerPauseControl;
     private bool _ownsLoggerProcess;
-    private bool _isLoggerPaused;
+    private readonly DispatcherTimer _pauseStatusTimer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     private bool _analysisInProgress;
     private bool _disposed;
 
@@ -43,8 +45,8 @@ public sealed class TrayController : IDisposable
     public TrayController()
     {
         _startLoggingItem = CreateMenuItem("Start Logging", (_, _) => StartLogger());
-        _pauseLoggingItem = CreateMenuItem("Pause Logging", (_, _) => PauseLogger());
-        _resumeLoggingItem = CreateMenuItem("Resume Logging", (_, _) => ResumeLogger());
+        _pauseLoggingItem = CreateMenuItem("Pause Logging", (_, _) => RequestPause(paused: true));
+        _resumeLoggingItem = CreateMenuItem("Resume Logging", (_, _) => RequestPause(paused: false));
         _stopLoggingItem = CreateMenuItem("Stop Logging", async (_, _) => await StopLoggerAsync());
         _generateReportItem = CreateMenuItem("Generate Report & Open", async (_, _) => await RunAnalysisAsync());
         _exportDataItem = CreateMenuItem("Export Activity to CSV...", async (_, _) => await ExportDataAsync());
@@ -53,6 +55,7 @@ public sealed class TrayController : IDisposable
         ContextMenu contextMenu = CreateContextMenu();
         contextMenu.Opened += (_, _) => UpdateMenuState();
         _trayIcon = new TrayIcon("Window Logger Controller", contextMenu);
+        _pauseStatusTimer.Tick += (_, _) => UpdateMenuState();
         CheckExistingProcess();
     }
 
@@ -132,9 +135,8 @@ public sealed class TrayController : IDisposable
             UserSettings settings = UserSettingsStore.Load(UserSettingsFile);
             bool paused = startPaused ?? settings.StartTrackingPaused;
             string stopEventName = $"Local\\WindowLogger-{Guid.NewGuid():N}";
-            string pauseEventName = $"Local\\WindowLogger-Pause-{Guid.NewGuid():N}";
             _loggerStopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, stopEventName);
-            _loggerPauseEvent = new EventWaitHandle(paused, EventResetMode.ManualReset, pauseEventName);
+            _loggerPauseControl = CollectorPauseControl.Create(paused);
 
             var startInfo = new ProcessStartInfo
             {
@@ -147,15 +149,21 @@ public sealed class TrayController : IDisposable
             startInfo.ArgumentList.Add("--stop-event");
             startInfo.ArgumentList.Add(stopEventName);
             startInfo.ArgumentList.Add("--pause-event");
-            startInfo.ArgumentList.Add(pauseEventName);
+            startInfo.ArgumentList.Add(_loggerPauseControl.Name);
             startInfo.ArgumentList.Add("--settings");
             startInfo.ArgumentList.Add(UserSettingsFile);
 
             _loggerProcess = Process.Start(startInfo)
                 ?? throw new InvalidOperationException("The logger process could not be created.");
             _ownsLoggerProcess = true;
-            _isLoggerPaused = paused;
-            _trayIcon.ShowBalloon("Window Logger", paused ? "Logging started in paused mode." : "Logging started.");
+            if (paused)
+            {
+                _pauseStatusTimer.Start();
+            }
+            else
+            {
+                _trayIcon.ShowBalloon("Window Logger", "Logging started.");
+            }
         }
         catch (Exception ex)
         {
@@ -166,30 +174,13 @@ public sealed class TrayController : IDisposable
         UpdateMenuState();
     }
 
-    private void PauseLogger()
+    private void RequestPause(bool paused)
     {
-        if (!_ownsLoggerProcess || !IsLoggerRunning() || _loggerPauseEvent is null || _isLoggerPaused)
+        if (_ownsLoggerProcess && IsLoggerRunning() && _loggerPauseControl?.TryRequestPause(paused) == true)
         {
-            return;
+            _pauseStatusTimer.Start();
+            UpdateMenuState();
         }
-
-        _loggerPauseEvent.Set();
-        _isLoggerPaused = true;
-        _trayIcon.ShowBalloon("Window Logger", "Tracking paused. Foreground-window activity is not being collected.");
-        UpdateMenuState();
-    }
-
-    private void ResumeLogger()
-    {
-        if (!_ownsLoggerProcess || !IsLoggerRunning() || _loggerPauseEvent is null || !_isLoggerPaused)
-        {
-            return;
-        }
-
-        _loggerPauseEvent.Reset();
-        _isLoggerPaused = false;
-        _trayIcon.ShowBalloon("Window Logger", "Tracking resumed.");
-        UpdateMenuState();
     }
 
     private async Task StopLoggerAsync(bool showNotification = true)
@@ -372,7 +363,7 @@ public sealed class TrayController : IDisposable
         }
 
         bool wasRunning = IsLoggerRunning();
-        bool wasPaused = wasRunning && _isLoggerPaused;
+        bool wasPaused = wasRunning && _loggerPauseControl?.IsPauseRequested == true;
         _analysisInProgress = true;
         UpdateMenuState();
         try
@@ -494,7 +485,7 @@ public sealed class TrayController : IDisposable
         try
         {
             bool wasRunning = IsLoggerRunning();
-            bool wasPaused = wasRunning && _isLoggerPaused;
+            bool wasPaused = wasRunning && _loggerPauseControl?.IsPauseRequested == true;
             if (wasRunning)
             {
                 await StopLoggerAsync(showNotification: false);
@@ -552,13 +543,28 @@ public sealed class TrayController : IDisposable
     private void UpdateMenuState()
     {
         bool isRunning = IsLoggerRunning();
+        bool owned = isRunning && _ownsLoggerProcess;
+        CollectorPauseState pauseState = _loggerPauseControl?.State ?? CollectorPauseState.Tracking;
+        bool pending = owned && pauseState is CollectorPauseState.Pausing or CollectorPauseState.Resuming;
         _startLoggingItem.IsEnabled = !isRunning;
         _stopLoggingItem.IsEnabled = isRunning;
-        _pauseLoggingItem.IsEnabled = isRunning && _ownsLoggerProcess && !_isLoggerPaused;
-        _resumeLoggingItem.IsEnabled = isRunning && _ownsLoggerProcess && _isLoggerPaused;
+        _pauseLoggingItem.IsEnabled = owned && pauseState == CollectorPauseState.Tracking;
+        _resumeLoggingItem.IsEnabled = owned && pauseState == CollectorPauseState.Paused;
+        _pauseLoggingItem.Header = owned && pauseState == CollectorPauseState.Pausing ? "Pausing…" : "Pause Logging";
+        _resumeLoggingItem.Header = owned && pauseState == CollectorPauseState.Resuming ? "Resuming…" : "Resume Logging";
         _generateReportItem.IsEnabled = !_analysisInProgress;
         _exportDataItem.IsEnabled = !_analysisInProgress && File.Exists(DatabaseFile);
         _importDataItem.IsEnabled = !_analysisInProgress && (!isRunning || _ownsLoggerProcess);
+
+        if (!pending && _pauseStatusTimer.IsEnabled)
+        {
+            _pauseStatusTimer.Stop();
+            if (owned)
+            {
+                _trayIcon.ShowBalloon("Window Logger",
+                    pauseState == CollectorPauseState.Paused ? "Tracking paused." : "Tracking resumed.");
+            }
+        }
     }
 
     private static void ShowError(string message) =>
@@ -581,10 +587,10 @@ public sealed class TrayController : IDisposable
         _loggerProcess = null;
         _loggerStopEvent?.Dispose();
         _loggerStopEvent = null;
-        _loggerPauseEvent?.Dispose();
-        _loggerPauseEvent = null;
+        _pauseStatusTimer.Stop();
+        _loggerPauseControl?.Dispose();
+        _loggerPauseControl = null;
         _ownsLoggerProcess = false;
-        _isLoggerPaused = false;
     }
 
     public void Dispose()

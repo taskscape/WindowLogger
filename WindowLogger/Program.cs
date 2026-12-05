@@ -15,11 +15,11 @@ internal static class Program
     private static TimeSpan _inactivityThreshold = TimeSpan.FromMinutes(1);
     private static bool _storeWindowTitles = true;
 
-    private static string _lastWindowTitle = string.Empty;
-    private static string _lastExecutableName = string.Empty;
-    private static uint _lastProcessId;
-    private static bool _inactive;
-    private static bool _sessionOpen;
+    private static readonly DateTime ClockStartUtc = DateTime.UtcNow;
+    private static readonly long ClockStart = Stopwatch.GetTimestamp();
+    private static WindowCaptureState _captureState = new();
+    private static long? _sessionStartId;
+    private static DateTime _nextCheckpointUtc;
     private static ActivityDatabase? _database;
     private static readonly object LogLock = new();
 
@@ -63,7 +63,7 @@ internal static class Program
         _inactivityThreshold = TimeSpan.FromSeconds(settings.InactivityThresholdSeconds);
         _storeWindowTitles = settings.StoreWindowTitles;
         ActivityRecord? recovered = _database.RecoverIncompleteSession(
-            DateTime.Now,
+            UtcNow(),
             TimeSpan.FromMinutes(settings.CrashRecoveryMaxMinutes));
         if (recovered is not null)
         {
@@ -71,16 +71,10 @@ internal static class Program
         }
         if (settings.RetentionDays > 0)
         {
-            _database.DeleteBefore(DateTime.Now.AddDays(-settings.RetentionDays));
+            _database.DeleteBefore(UtcNow().ToLocalTime().AddDays(-settings.RetentionDays));
         }
 
-        using EventWaitHandle? pauseEvent = OpenPauseEvent(args);
-        bool initiallyPaused = pauseEvent?.WaitOne(0) == true || (pauseEvent is null && settings.StartTrackingPaused);
-        if (!initiallyPaused)
-        {
-            StartSession();
-        }
-
+        using CollectorPauseControl? pauseControl = OpenPauseControl(args);
         using var cancellation = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) =>
         {
@@ -88,7 +82,8 @@ internal static class Program
             cancellation.Cancel();
         };
 
-        Task pollingTask = PollAsync(pauseEvent, initiallyPaused, cancellation.Token);
+        Task pollingTask = Task.Run(() => Poll(
+            pauseControl, settings.StartTrackingPaused, _pollInterval, CaptureWindow, EndSession, cancellation.Token));
 
         try
         {
@@ -106,11 +101,17 @@ internal static class Program
                 // Expected during normal shutdown.
             }
 
-            EndSession();
-            lock (LogLock)
+            try
             {
-                _database?.Dispose();
-                _database = null;
+                EndSession();
+            }
+            finally
+            {
+                lock (LogLock)
+                {
+                    _database?.Dispose();
+                    _database = null;
+                }
             }
         }
     }
@@ -125,13 +126,13 @@ internal static class Program
         return UserSettingsStore.Load(path);
     }
 
-    private static EventWaitHandle? OpenPauseEvent(string[] args)
+    private static CollectorPauseControl? OpenPauseControl(string[] args)
     {
         int eventOptionIndex = Array.FindIndex(args, arg =>
             string.Equals(arg, "--pause-event", StringComparison.OrdinalIgnoreCase));
 
         return eventOptionIndex >= 0 && eventOptionIndex + 1 < args.Length
-            ? EventWaitHandle.OpenExisting(args[eventOptionIndex + 1])
+            ? CollectorPauseControl.Open(args[eventOptionIndex + 1])
             : null;
     }
 
@@ -153,85 +154,116 @@ internal static class Program
         Task.WhenAny(inputTask, cancellationTask).GetAwaiter().GetResult();
     }
 
-    private static async Task PollAsync(
-        EventWaitHandle? pauseEvent,
-        bool initiallyPaused,
+    internal static void Poll(
+        CollectorPauseControl? pauseControl,
+        bool startPaused,
+        TimeSpan pollInterval,
+        Action<bool> captureWindow,
+        Action endSession,
         CancellationToken cancellationToken)
     {
-        using var timer = new PeriodicTimer(_pollInterval);
-        bool wasPaused = initiallyPaused;
+        WaitHandle? changeSignal = pauseControl?.ChangeSignal;
+        WaitHandle[] handles = changeSignal is not null
+            ? [cancellationToken.WaitHandle, changeSignal]
+            : [cancellationToken.WaitHandle];
+        bool wasPaused = pauseControl?.IsPauseRequested ?? startPaused;
 
-        do
+        while (!cancellationToken.IsCancellationRequested)
         {
+            bool isPaused = pauseControl?.IsPauseRequested ?? startPaused;
+            TimeSpan delay = pollInterval;
             try
             {
-                bool isPaused = pauseEvent?.WaitOne(0) ?? initiallyPaused;
                 if (isPaused)
                 {
-                    if (!wasPaused)
+                    endSession();
+                    pauseControl?.AcknowledgePause();
+                    wasPaused = true;
+                    if (pauseControl is null || changeSignal is not null)
                     {
-                        EndSession();
+                        delay = Timeout.InfiniteTimeSpan;
                     }
-                }
-                else if (wasPaused)
-                {
-                    StartSession();
-                    CaptureCurrentWindowSnapshot();
                 }
                 else
                 {
-                    PollActiveWindow();
+                    captureWindow(wasPaused);
+                    if (wasPaused)
+                    {
+                        pauseControl?.AcknowledgeResume();
+                        wasPaused = false;
+                    }
                 }
-
-                wasPaused = isPaused;
             }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"Window polling failed: {ex.Message}");
+                if (isPaused || wasPaused)
+                {
+                    delay = TimeSpan.FromMilliseconds(250);
+                }
             }
+
+            WaitHandle.WaitAny(handles, delay);
         }
-        while (await timer.WaitForNextTickAsync(cancellationToken));
     }
 
-    private static void WriteLog(string windowTitle, string executableName, string status)
+    private static void CaptureWindow(bool afterPause)
+    {
+        DateTime observedAt = UtcNow();
+        StartSession(observedAt);
+        bool inactive = UserActivityDetector.IsUserInactive(_inactivityThreshold);
+        WindowInfo? window = (!inactive || afterPause) && TryGetActiveWindow(out WindowInfo active)
+            ? active
+            : null;
+        if (_captureState.Observe(observedAt, inactive, window, GetExecutableName, WriteLog) &&
+            observedAt >= _nextCheckpointUtc)
+        {
+            _database!.UpdateSessionCheckpoint(_sessionStartId!.Value, observedAt);
+            _nextCheckpointUtc = observedAt.AddSeconds(30);
+        }
+    }
+
+    private static DateTime UtcNow() => ClockStartUtc + Stopwatch.GetElapsedTime(ClockStart);
+
+    private static void WriteLog(DateTime timestamp, string windowTitle, string executableName, string status)
     {
         string displayName = _storeWindowTitles
             ? ActivityCapturedValue.Format(windowTitle, executableName)
             : ActivityCapturedValue.Format(string.Empty, executableName);
-        WriteRecord(displayName, status);
+        WriteRecord(timestamp, displayName, status);
     }
 
-    private static void WriteSessionMarker(string status) => WriteRecord(string.Empty, status);
-
-    private static void StartSession()
+    private static void StartSession(DateTime timestamp)
     {
-        if (_sessionOpen)
+        if (_sessionStartId.HasValue)
         {
             return;
         }
 
-        WriteSessionMarker("SessionStart");
-        _sessionOpen = true;
+        _sessionStartId = WriteRecord(timestamp, string.Empty, "SessionStart");
+        _captureState = new WindowCaptureState();
+        _nextCheckpointUtc = timestamp;
     }
 
     private static void EndSession()
     {
-        if (!_sessionOpen)
+        if (!_sessionStartId.HasValue)
         {
             return;
         }
 
-        WriteSessionMarker("SessionEnd");
-        _sessionOpen = false;
+        _captureState.Flush(WriteLog);
+        WriteRecord(UtcNow(), string.Empty, "SessionEnd");
+        _sessionStartId = null;
     }
 
-    private static void WriteRecord(string windowTitle, string status)
+    private static long WriteRecord(DateTime timestamp, string windowTitle, string status)
     {
-        ActivityRecord record = ActivityRecord.Create(DateTime.Now, windowTitle, status);
+        ActivityRecord record = ActivityRecord.Create(timestamp.ToLocalTime(), windowTitle, status);
         Console.WriteLine($"{record.Timestamp:yyyy-MM-dd HH:mm:ss},{record.WindowTitle},{record.Status}");
         lock (LogLock)
         {
-            _database?.Append(record);
+            return _database!.Append(record);
         }
     }
 
@@ -259,70 +291,6 @@ internal static class Program
             $"{Path.GetFileNameWithoutExtension(legacyCsvPath)}.migrated-{DateTime.Now:yyyyMMdd-HHmmss}.csv");
         File.Move(legacyCsvPath, archivePath);
         Console.WriteLine($"Imported {imported} legacy CSV records and archived the source as {archivePath}.");
-    }
-
-    private static void PollActiveWindow()
-    {
-        bool isInactive = UserActivityDetector.IsUserInactive(_inactivityThreshold);
-
-        if (isInactive != _inactive)
-        {
-            _inactive = isInactive;
-
-            if (_inactive)
-            {
-                WriteLog(
-                    string.IsNullOrWhiteSpace(_lastWindowTitle) ? "Unknown" : _lastWindowTitle,
-                    string.IsNullOrWhiteSpace(_lastExecutableName) ? "unknown" : _lastExecutableName,
-                    "Inactive");
-            }
-            else if (TryGetActiveWindow(out WindowInfo activeWindow))
-            {
-                UpdateLastWindow(activeWindow);
-                WriteLog(_lastWindowTitle, _lastExecutableName, "Active");
-            }
-
-            return;
-        }
-
-        if (_inactive || !TryGetActiveWindow(out WindowInfo currentWindow))
-        {
-            return;
-        }
-
-        if (currentWindow.ProcessId == _lastProcessId && currentWindow.Title == _lastWindowTitle)
-        {
-            return;
-        }
-
-        UpdateLastWindow(currentWindow);
-        WriteLog(_lastWindowTitle, _lastExecutableName, "Active");
-    }
-
-    private static void CaptureCurrentWindowSnapshot()
-    {
-        _inactive = UserActivityDetector.IsUserInactive(_inactivityThreshold);
-        if (!TryGetActiveWindow(out WindowInfo currentWindow))
-        {
-            _lastWindowTitle = string.Empty;
-            _lastExecutableName = string.Empty;
-            _lastProcessId = 0;
-            return;
-        }
-
-        UpdateLastWindow(currentWindow);
-        WriteLog(_lastWindowTitle, _lastExecutableName, _inactive ? "Inactive" : "Active");
-    }
-
-    private static void UpdateLastWindow(WindowInfo window)
-    {
-        string executableName = window.ProcessId == _lastProcessId && !string.IsNullOrEmpty(_lastExecutableName)
-            ? _lastExecutableName
-            : GetExecutableName(window.ProcessId);
-
-        _lastWindowTitle = window.Title;
-        _lastProcessId = window.ProcessId;
-        _lastExecutableName = executableName;
     }
 
     private static bool TryGetActiveWindow(out WindowInfo window)
@@ -363,6 +331,4 @@ internal static class Program
             return "unknown";
         }
     }
-
-    private readonly record struct WindowInfo(string Title, uint ProcessId);
 }

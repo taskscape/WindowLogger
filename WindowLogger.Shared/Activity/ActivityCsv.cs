@@ -6,9 +6,15 @@ namespace WindowLogger.Shared.Activity;
 
 public static class ActivityCsv
 {
-    private const string TimestampFormat = "yyyy-MM-dd HH:mm:ss";
+    private static readonly string[] LegacyTimestampFormats = ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm:ss.FFFFFFF"];
 
-    public static IEnumerable<ActivityRecord> Read(string path, Action<string>? warningSink = null)
+    public static IEnumerable<ActivityRecord> Read(string path, Action<string>? warningSink = null) =>
+        ReadRecords(path, message => warningSink?.Invoke($"Warning: {message}"));
+
+    public static IEnumerable<ActivityRecord> ReadStrict(string path) =>
+        ReadRecords(path, message => throw new InvalidDataException(message));
+
+    private static IEnumerable<ActivityRecord> ReadRecords(string path, Action<string> reportInvalidRecord)
     {
         using var parser = new TextFieldParser(path, Encoding.UTF8, detectEncoding: true)
         {
@@ -21,6 +27,7 @@ public static class ActivityCsv
         bool firstRecord = true;
         while (!parser.EndOfData)
         {
+            long lineNumber = parser.LineNumber;
             string[]? fields;
             try
             {
@@ -28,7 +35,7 @@ public static class ActivityCsv
             }
             catch (MalformedLineException ex)
             {
-                Warn(warningSink, $"Skipping malformed CSV record near line {ex.LineNumber}: {ex.Message}");
+                reportInvalidRecord($"Malformed CSV record near line {ex.LineNumber}: {ex.Message}");
                 continue;
             }
 
@@ -40,7 +47,7 @@ public static class ActivityCsv
             if (firstRecord)
             {
                 firstRecord = false;
-                if (fields.Length >= 3 &&
+                if (fields.Length == 3 &&
                     string.Equals(fields[0].TrimStart('\uFEFF'), "Timestamp", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
@@ -49,18 +56,13 @@ public static class ActivityCsv
 
             if (fields.Length != 3)
             {
-                Warn(warningSink, $"Skipping record near line {parser.LineNumber}: expected 3 columns, found {fields.Length}.");
+                reportInvalidRecord($"Invalid CSV record near line {lineNumber}: expected 3 columns, found {fields.Length}.");
                 continue;
             }
 
-            if (!DateTime.TryParseExact(
-                    fields[0].Trim(),
-                    TimestampFormat,
-                    CultureInfo.InvariantCulture,
-                    DateTimeStyles.None,
-                    out DateTime timestamp))
+            if (!TryParseTimestamp(fields[0].Trim(), out DateTime timestamp))
             {
-                Warn(warningSink, $"Skipping record near line {parser.LineNumber}: invalid timestamp.");
+                reportInvalidRecord($"Invalid CSV record near line {lineNumber}: invalid timestamp.");
                 continue;
             }
 
@@ -71,7 +73,7 @@ public static class ActivityCsv
             }
             catch (ArgumentException ex)
             {
-                Warn(warningSink, $"Skipping record near line {parser.LineNumber}: {ex.Message}");
+                reportInvalidRecord($"Invalid CSV record near line {lineNumber}: {ex.Message}");
                 continue;
             }
 
@@ -92,17 +94,27 @@ public static class ActivityCsv
         foreach (ActivityRecord record in records)
         {
             writer.WriteLine(string.Join(",",
-                Escape(record.Timestamp.ToString(TimestampFormat, CultureInfo.InvariantCulture)),
+                Escape(new DateTimeOffset(record.UtcTimestamp).ToString("O", CultureInfo.InvariantCulture)),
                 Escape(record.WindowTitle),
                 Escape(record.Status)));
         }
+    }
+
+    private static bool TryParseTimestamp(string value, out DateTime timestamp)
+    {
+        if (DateTimeOffset.TryParseExact(value, "O", CultureInfo.InvariantCulture, DateTimeStyles.None,
+                out DateTimeOffset instant))
+        {
+            timestamp = instant.LocalDateTime;
+            return true;
+        }
+
+        return DateTime.TryParseExact(value, LegacyTimestampFormats, CultureInfo.InvariantCulture,
+            DateTimeStyles.None, out timestamp);
     }
 
     private static string Escape(string value) =>
         value.IndexOfAny([',', '"', '\r', '\n']) < 0
             ? value
             : $"\"{value.Replace("\"", "\"\"")}\"";
-
-    private static void Warn(Action<string>? warningSink, string message) =>
-        warningSink?.Invoke($"Warning: {message}");
 }

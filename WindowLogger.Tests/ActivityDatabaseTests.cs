@@ -94,6 +94,38 @@ public sealed class ActivityDatabaseTests
         }
     }
 
+    [TestCase("invalid,Missing,Inactive")]
+    [TestCase("2026-07-10 09:02:00,Missing,Unknown")]
+    [TestCase("2026-07-10 09:02:00,Missing")]
+    [TestCase("2026-07-10 09:02:00,\"Unclosed,Inactive")]
+    public void Invalid_csv_replacement_rolls_back_even_after_valid_rows(string invalidRow)
+    {
+        string path = CreateDatabasePath();
+        string csvPath = Path.ChangeExtension(path, ".csv");
+        try
+        {
+            using var database = new ActivityDatabase(path);
+            ActivityRecord original = ActivityRecord.Create(new DateTime(2026, 7, 10, 9, 0, 0), "Original", "Active");
+            database.Append(original);
+            File.WriteAllLines(csvPath,
+            [
+                "Timestamp,WindowTitle,Status",
+                "2026-07-10 09:01:00,Replacement,Active",
+                invalidRow
+            ]);
+
+            var error = Assert.Throws<InvalidDataException>(() => database.Import(ActivityCsv.ReadStrict(csvPath), replace: true));
+            Assert.That(error!.Message, Does.Contain("line 3"));
+            Assert.That(database.Read().ToArray(), Is.EqualTo(new[] { original }));
+            Assert.That(ActivityCsv.Read(csvPath).Single().WindowTitle, Is.EqualTo("Replacement"));
+        }
+        finally
+        {
+            File.Delete(csvPath);
+            DeleteDatabase(path);
+        }
+    }
+
     [Test]
     public void Incomplete_session_is_closed_with_a_conservative_recovery_cap()
     {
@@ -138,7 +170,7 @@ public sealed class ActivityDatabaseTests
             ];
 
             ActivityCsv.Write(csvPath, source);
-            List<ActivityRecord> restored = ActivityCsv.Read(csvPath).ToList();
+            List<ActivityRecord> restored = ActivityCsv.ReadStrict(csvPath).ToList();
 
             Assert.That(restored, Is.EqualTo(source));
         }

@@ -7,7 +7,9 @@ public sealed record TimelineSelection(DateTime Start, DateTime End)
     public static TimelineSelection? FromPositions(
         double anchor, double position, double width, DateTime rangeStart, DateTime rangeEnd)
     {
-        if (width <= 0 || rangeEnd <= rangeStart)
+        DateTime startUtc = rangeStart.ToUniversalTime();
+        long ticks = (rangeEnd.ToUniversalTime() - startUtc).Ticks;
+        if (width <= 0 || ticks <= 0)
         {
             return null;
         }
@@ -17,9 +19,8 @@ public sealed record TimelineSelection(DateTime Start, DateTime End)
         {
             return null;
         }
-        long ticks = (rangeEnd - rangeStart).Ticks;
         return new TimelineSelection(
-            rangeStart.AddTicks((long)Math.Round(ticks * (left / width))),
-            rangeStart.AddTicks((long)Math.Round(ticks * (right / width))));
+            startUtc.AddTicks((long)Math.Round(ticks * (left / width))).ToLocalTime(),
+            startUtc.AddTicks((long)Math.Round(ticks * (right / width))).ToLocalTime());
     }
 }

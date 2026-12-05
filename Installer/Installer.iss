@@ -49,7 +49,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "startup"; Description: "Start WindowLogger when I sign in to Windows"; GroupDescription: "Startup:"; Flags: unchecked
 
 [Files]
-Source: "{#MyAppPath}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#MyAppPath}\*"; DestDir: "{app}"; Excludes: "\appsettings.json"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#MyAppPath}\appsettings.json"; DestDir: "{app}"; Flags: onlyifdoesntexist
 
 [Icons]
 Name: "{group}\WindowLogger"; Filename: "{app}\{#MyAppExeName}"

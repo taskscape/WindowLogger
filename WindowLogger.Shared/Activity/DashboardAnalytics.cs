@@ -10,7 +10,9 @@ public sealed record TimelineBlock(
     string WindowTitle,
     IReadOnlyList<string> Categories)
 {
-    public double Minutes => (End - Start).TotalMinutes;
+    public DateTime StartUtc => Start.ToUniversalTime();
+    public DateTime EndUtc => End.ToUniversalTime();
+    public double Minutes => (EndUtc - StartUtc).TotalMinutes;
 }
 
 public sealed record DashboardBreakdown(
@@ -69,14 +71,18 @@ public static class DashboardAnalytics
             ClipTimeline(snapshot.PreviousTimeline, previousStart, previousEnd));
 
     private static IReadOnlyList<TimelineBlock> ClipTimeline(
-        IEnumerable<TimelineBlock> blocks, DateTime start, DateTime end) => blocks
-        .Where(block => end > start && block.Start < end && block.End > start)
-        .Select(block => block with
-        {
-            Start = block.Start < start ? start : block.Start,
-            End = block.End > end ? end : block.End
-        })
-        .ToArray();
+        IEnumerable<TimelineBlock> blocks, DateTime start, DateTime end)
+    {
+        DateTime startUtc = start.ToUniversalTime();
+        DateTime endUtc = end.ToUniversalTime();
+        return blocks.Where(block => endUtc > startUtc && block.StartUtc < endUtc && block.EndUtc > startUtc)
+            .Select(block => block with
+            {
+                Start = block.StartUtc < startUtc ? start : block.Start,
+                End = block.EndUtc > endUtc ? end : block.End
+            })
+            .ToArray();
+    }
 
     private static DashboardSnapshot CreateSnapshot(
         IReadOnlyList<TimelineBlock> current, IReadOnlyList<TimelineBlock> previous) => new()
@@ -99,6 +105,8 @@ public static class DashboardAnalytics
     {
         var blocks = new List<TimelineBlock>();
         var evaluations = new Dictionary<string, RuleEvaluationResult>(StringComparer.Ordinal);
+        DateTime rangeStartUtc = rangeStart.ToUniversalTime();
+        DateTime rangeEndUtc = rangeEnd.ToUniversalTime();
         ActivityRecord? currentUsage = null;
         foreach (ActivityRecord record in records)
         {
@@ -108,16 +116,15 @@ public static class DashboardAnalytics
                     currentUsage = null;
                     break;
                 case ActivityRecordKind.SessionEnd:
-                    AddBlock(currentUsage, record.Timestamp, settings, rangeStart, rangeEnd, blocks, evaluations);
+                    AddBlock(currentUsage, record.UtcTimestamp, settings, rangeStartUtc, rangeEndUtc, blocks, evaluations);
                     currentUsage = null;
                     break;
                 case ActivityRecordKind.Usage:
-                    AddBlock(currentUsage, record.Timestamp, settings, rangeStart, rangeEnd, blocks, evaluations);
+                    AddBlock(currentUsage, record.UtcTimestamp, settings, rangeStartUtc, rangeEndUtc, blocks, evaluations);
                     currentUsage = record;
                     break;
             }
         }
-        AddBlock(currentUsage, rangeEnd, settings, rangeStart, rangeEnd, blocks, evaluations);
         return blocks;
     }
 
@@ -134,7 +141,7 @@ public static class DashboardAnalytics
         {
             return;
         }
-        DateTime start = usage.Timestamp < rangeStart ? rangeStart : usage.Timestamp;
+        DateTime start = usage.UtcTimestamp < rangeStart ? rangeStart : usage.UtcTimestamp;
         DateTime end = eventEnd > rangeEnd ? rangeEnd : eventEnd;
         if (end <= start)
         {
@@ -152,7 +159,7 @@ public static class DashboardAnalytics
         }
         string application = evaluation.MatchedApplication ?? "Unmatched";
         string[] categories = evaluation.Categories.DefaultIfEmpty("Uncategorized").ToArray();
-        blocks.Add(new TimelineBlock(start, end, usage.Status, application, usage.WindowTitle, categories));
+        blocks.Add(new TimelineBlock(start.ToLocalTime(), end.ToLocalTime(), usage.Status, application, usage.WindowTitle, categories));
     }
 
     private static List<TimelineBlock> ApplyFilters(

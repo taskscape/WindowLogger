@@ -11,4 +11,7 @@ public sealed record LogEvent(
     DateTime Timestamp,
     string WindowTitle,
     string Status,
-    LogEventKind Kind);
+    LogEventKind Kind)
+{
+    public DateTime UtcTimestamp => Timestamp.ToUniversalTime();
+}

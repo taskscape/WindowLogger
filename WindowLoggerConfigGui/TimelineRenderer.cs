@@ -44,15 +44,17 @@ public static class TimelineRenderer
     {
         canvas.Children.Clear();
         double width = canvas.ActualWidth;
-        if (width <= 0 || rangeEnd <= rangeStart)
+        DateTime rangeStartUtc = rangeStart.ToUniversalTime();
+        DateTime rangeEndUtc = rangeEnd.ToUniversalTime();
+        if (width <= 0 || rangeEndUtc <= rangeStartUtc)
         {
             return;
         }
 
-        double periodTicks = (rangeEnd - rangeStart).Ticks;
+        double periodTicks = (rangeEndUtc - rangeStartUtc).Ticks;
         foreach (KeyValuePair<DateTime, string> tick in ticks)
         {
-            double x = (tick.Key - rangeStart).Ticks / periodTicks * width;
+            double x = (tick.Key.ToUniversalTime() - rangeStartUtc).Ticks / periodTicks * width;
             canvas.Children.Add(new Line
             {
                 X1 = x, X2 = x, Y1 = 0, Y2 = RowHeight,
@@ -66,14 +68,14 @@ public static class TimelineRenderer
 
         foreach (TimelineBlock block in blocks)
         {
-            DateTime start = block.Start < rangeStart ? rangeStart : block.Start;
-            DateTime end = block.End > rangeEnd ? rangeEnd : block.End;
+            DateTime start = block.StartUtc < rangeStartUtc ? rangeStartUtc : block.StartUtc;
+            DateTime end = block.EndUtc > rangeEndUtc ? rangeEndUtc : block.EndUtc;
             if (end <= start)
             {
                 continue;
             }
 
-            double left = (start - rangeStart).Ticks / periodTicks * width;
+            double left = (start - rangeStartUtc).Ticks / periodTicks * width;
             double blockWidth = Math.Min(width - left, Math.Max(2, (end - start).Ticks / periodTicks * width));
             string[] names = grouping switch
             {
@@ -123,13 +125,14 @@ public static class TimelineRenderer
         {
             canvas.Children.Remove(overlay);
         }
-        if (selection is null || canvas.ActualWidth <= 0 || rangeEnd <= rangeStart)
+        DateTime rangeStartUtc = rangeStart.ToUniversalTime();
+        double ticks = (rangeEnd.ToUniversalTime() - rangeStartUtc).Ticks;
+        if (selection is null || canvas.ActualWidth <= 0 || ticks <= 0)
         {
             return;
         }
-        double ticks = (rangeEnd - rangeStart).Ticks;
-        double left = Math.Clamp((selection.Start - rangeStart).Ticks / ticks, 0, 1) * canvas.ActualWidth;
-        double right = Math.Clamp((selection.End - rangeStart).Ticks / ticks, 0, 1) * canvas.ActualWidth;
+        double left = Math.Clamp((selection.Start.ToUniversalTime() - rangeStartUtc).Ticks / ticks, 0, 1) * canvas.ActualWidth;
+        double right = Math.Clamp((selection.End.ToUniversalTime() - rangeStartUtc).Ticks / ticks, 0, 1) * canvas.ActualWidth;
         if (right <= left)
         {
             return;

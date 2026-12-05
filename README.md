@@ -106,7 +106,7 @@ For the current day, week, or month, comparisons use the same elapsed portion of
 
 ### 4. Generate a report
 
-Choose **Generate Report** on the Dashboard. WindowLogger reads a consistent SQLite snapshot—even while collection continues—creates a timestamped workbook in the configured report folder, and opens it with the system's associated spreadsheet application.
+Choose **Generate Report** on the Dashboard. WindowLogger uses a snapshot of the rules loaded in the Control Center and reads a consistent SQLite snapshot while collection continues. It creates a timestamped workbook in the configured report folder and opens it with the system's associated spreadsheet application.
 
 The workbook contains:
 
@@ -177,7 +177,7 @@ dotnet WindowAnalyser.dll WindowLogger.db Report.xlsx
 
 The logger automatically imports a legacy `WindowLogger.csv` when it creates an empty database, then renames the source to `WindowLogger.migrated-<timestamp>.csv` so it cannot be imported twice.
 
-If a crash or forced termination leaves a session open, the next logger start inserts a conservative session end capped by `CrashRecoveryMaxMinutes`. This prevents the unknown time until restart from being attributed to the last active window.
+The logger saves periodic checkpoints while collecting. Reports and dashboards count an open session through its latest confirmed activity. After a crash, the logger closes the session at the last confirmed activity. For older databases without checkpoints, it estimates the end using `CrashRecoveryMaxMinutes`.
 
 ### Tracking, privacy, and retention settings
 
@@ -190,6 +190,8 @@ CSV imports and exports contain three columns:
 ```text
 Timestamp,Window Title [Executable],Status
 ```
+
+New exports use UTC timestamps with fractional seconds, for example `2026-01-18T08:15:30.1234567+00:00`. Imports also accept legacy timestamps and interpret them in the computer's local time zone.
 
 **Example Content:**
 
@@ -284,7 +286,7 @@ Each recorded status applies from its timestamp until the next usage event or se
 ### Command Line Usage
 
 ```bash
-WindowAnalyser.exe <input-db-or-csv-file> <output-xlsx-file>
+WindowAnalyser.exe <input-db-or-csv-file> <output-xlsx-file> [--config <path|->]
 WindowAnalyser.exe export <input-db-file> <output-csv-file> [--from <date>] [--to <exclusive-date>]
 WindowAnalyser.exe import <input-csv-file> <output-db-file> [--replace]
 ```
@@ -293,7 +295,8 @@ WindowAnalyser.exe import <input-csv-file> <output-db-file> [--replace]
 
 - `input-db-or-csv-file` - Path to the SQLite database or a portable legacy CSV export
 - `output-xlsx-file` - Desired path/name for the Excel report
-- `--from` / `--to` - Optional indexed export range; the lower bound is inclusive and upper bound exclusive
+- `--config` - Load rules from the specified JSON file, or read JSON from standard input with `-`
+- `--from` / `--to` - Export the activity within an inclusive start and exclusive end. The export clips intervals that cross either boundary.
 - `--replace` - Atomically replaces the destination database contents during import
 
 **Examples:**
