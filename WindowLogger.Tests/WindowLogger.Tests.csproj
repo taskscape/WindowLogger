@@ -19,5 +19,6 @@
     <ProjectReference Include="..\WindowLogger\WindowLogger.csproj" />
     <ProjectReference Include="..\WindowLogger.Shared\WindowLogger.Shared.csproj" />
     <ProjectReference Include="..\WindowLoggerConfigGui\WindowLoggerConfigGui.csproj" />
+    <ProjectReference Include="..\WindowLoggerTray\WindowLoggerTray.csproj" />
   </ItemGroup>
 </Project>

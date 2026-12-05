@@ -1,4 +1,5 @@
 using ClosedXML.Excel;
+using WindowLogger.Shared.IO;
 
 namespace WindowAnalyser;
 
@@ -11,7 +12,7 @@ public sealed class WorkbookReportWriter
         WriteUsageSheet(workbook, "Applications", "Application", result.Applications);
         WriteUsageSheet(workbook, "Undefined Applications", "Application", result.UndefinedApplications);
         WriteWindowsSheet(workbook, result.Windows);
-        workbook.SaveAs(outputPath);
+        AtomicFile.Write(outputPath, temporary => workbook.SaveAs(temporary));
     }
 
     private static void WriteUsageSheet(

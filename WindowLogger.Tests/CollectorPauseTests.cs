@@ -89,4 +89,36 @@ public sealed class CollectorPauseTests
 
         Assert.That(captured, Is.False);
     }
+
+    [Test]
+    public async Task Maintenance_wakes_the_collector_while_capture_is_paused()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var ranAgain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int maintenanceCalls = 0;
+        bool captured = false;
+        Task polling = Task.Run(() => Program.Poll(
+            pauseControl: null, startPaused: true, pollInterval: TimeSpan.FromMinutes(1),
+            captureWindow: _ => captured = true, endSession: () => { }, cancellation.Token,
+            runMaintenance: () =>
+            {
+                if (++maintenanceCalls == 1)
+                {
+                    return TimeSpan.FromMilliseconds(20);
+                }
+                ranAgain.TrySetResult();
+                return TimeSpan.FromHours(1);
+            }));
+
+        try
+        {
+            await ranAgain.Task.WaitAsync(TestTimeout);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await polling.WaitAsync(TestTimeout);
+        }
+        Assert.That(captured, Is.False);
+    }
 }

@@ -10,13 +10,11 @@ namespace WindowLogger;
 internal static class Program
 {
     private const string DatabaseFileName = "WindowLogger.db";
-    private const string SingleInstanceMutexName = @"Local\WindowLogger-Collector-D78EF332-EED0-4B29-B475-6D74299D71E5";
     private static TimeSpan _pollInterval = TimeSpan.FromMilliseconds(500);
     private static TimeSpan _inactivityThreshold = TimeSpan.FromMinutes(1);
     private static bool _storeWindowTitles = true;
 
-    private static readonly DateTime ClockStartUtc = DateTime.UtcNow;
-    private static readonly long ClockStart = Stopwatch.GetTimestamp();
+    private static readonly CollectorClock Clock = new(TimeProvider.System);
     private static WindowCaptureState _captureState = new();
     private static long? _sessionStartId;
     private static DateTime _nextCheckpointUtc;
@@ -37,10 +35,10 @@ internal static class Program
 
     private static void Main(string[] args)
     {
-        using var singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out bool createdNew);
-        if (!createdNew)
+        using IDisposable? collectorInstance = CollectorInstance.TryAcquire();
+        if (collectorInstance is null)
         {
-            Console.Error.WriteLine("Another WindowLogger collector is already running.");
+            Console.Error.WriteLine("Another WindowLogger collector or history change is already running.");
             return;
         }
 
@@ -69,10 +67,11 @@ internal static class Program
         {
             Console.WriteLine($"Recovered incomplete session at {recovered.Timestamp:yyyy-MM-dd HH:mm:ss}.");
         }
-        if (settings.RetentionDays > 0)
-        {
-            _database.DeleteBefore(UtcNow().ToLocalTime().AddDays(-settings.RetentionDays));
-        }
+        Clock.AlignWithHistory(_database.ReadRecent(1).FirstOrDefault()?.UtcTimestamp);
+        ActivityRetention? retention = settings.RetentionDays > 0
+            ? new ActivityRetention(settings.RetentionDays, cutoff => _database.DeleteBefore(cutoff), TimeProvider.System)
+            : null;
+        retention?.RunIfDue();
 
         using CollectorPauseControl? pauseControl = OpenPauseControl(args);
         using var cancellation = new CancellationTokenSource();
@@ -83,7 +82,8 @@ internal static class Program
         };
 
         Task pollingTask = Task.Run(() => Poll(
-            pauseControl, settings.StartTrackingPaused, _pollInterval, CaptureWindow, EndSession, cancellation.Token));
+            pauseControl, settings.StartTrackingPaused, _pollInterval, CaptureWindow, EndSession, cancellation.Token,
+            retention is null ? null : retention.RunIfDue));
 
         try
         {
@@ -160,7 +160,8 @@ internal static class Program
         TimeSpan pollInterval,
         Action<bool> captureWindow,
         Action endSession,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<TimeSpan>? runMaintenance = null)
     {
         WaitHandle? changeSignal = pauseControl?.ChangeSignal;
         WaitHandle[] handles = changeSignal is not null
@@ -203,6 +204,14 @@ internal static class Program
                 }
             }
 
+            if (runMaintenance is not null && !cancellationToken.IsCancellationRequested)
+            {
+                TimeSpan maintenanceDelay = runMaintenance();
+                if (delay == Timeout.InfiniteTimeSpan || maintenanceDelay < delay)
+                {
+                    delay = maintenanceDelay;
+                }
+            }
             WaitHandle.WaitAny(handles, delay);
         }
     }
@@ -212,18 +221,18 @@ internal static class Program
         DateTime observedAt = UtcNow();
         StartSession(observedAt);
         bool inactive = UserActivityDetector.IsUserInactive(_inactivityThreshold);
-        WindowInfo? window = (!inactive || afterPause) && TryGetActiveWindow(out WindowInfo active)
-            ? active
+        WindowInfo? window = !inactive || afterPause
+            ? ReadWindow(GetForegroundWindow(), _storeWindowTitles, GetWindowProcessId, ReadWindowTitle)
             : null;
-        if (_captureState.Observe(observedAt, inactive, window, GetExecutableName, WriteLog) &&
-            observedAt >= _nextCheckpointUtc)
+        _captureState.Observe(observedAt, inactive, window, GetExecutableName, WriteLog);
+        if (observedAt >= _nextCheckpointUtc)
         {
             _database!.UpdateSessionCheckpoint(_sessionStartId!.Value, observedAt);
             _nextCheckpointUtc = observedAt.AddSeconds(30);
         }
     }
 
-    private static DateTime UtcNow() => ClockStartUtc + Stopwatch.GetElapsedTime(ClockStart);
+    private static DateTime UtcNow() => Clock.UtcNow;
 
     private static void WriteLog(DateTime timestamp, string windowTitle, string executableName, string status)
     {
@@ -293,30 +302,31 @@ internal static class Program
         Console.WriteLine($"Imported {imported} legacy CSV records and archived the source as {archivePath}.");
     }
 
-    private static bool TryGetActiveWindow(out WindowInfo window)
+    internal static WindowInfo? ReadWindow(
+        IntPtr handle, bool storeWindowTitles, Func<IntPtr, uint> readProcessId, Func<IntPtr, string> readTitle)
     {
-        window = default;
-        IntPtr handle = GetForegroundWindow();
         if (handle == IntPtr.Zero)
         {
-            return false;
+            return null;
         }
 
+        uint processId = readProcessId(handle);
+        return processId == 0 ? null : new WindowInfo(storeWindowTitles ? readTitle(handle) : string.Empty, processId);
+    }
+
+    private static uint GetWindowProcessId(IntPtr handle) =>
+        GetWindowThreadProcessId(handle, out uint processId) == 0 ? 0 : processId;
+
+    private static string ReadWindowTitle(IntPtr handle)
+    {
         int titleLength = GetWindowTextLengthW(handle);
         if (titleLength <= 0)
         {
-            return false;
+            return string.Empty;
         }
 
         var buffer = new StringBuilder(titleLength + 1);
-        if (GetWindowTextW(handle, buffer, buffer.Capacity) <= 0)
-        {
-            return false;
-        }
-
-        GetWindowThreadProcessId(handle, out uint processId);
-        window = new WindowInfo(buffer.ToString(), processId);
-        return true;
+        return GetWindowTextW(handle, buffer, buffer.Capacity) > 0 ? buffer.ToString() : string.Empty;
     }
 
     private static string GetExecutableName(uint processId)

@@ -987,7 +987,7 @@ public partial class MainWindow : Window
                 ? AppContext.BaseDirectory
                 : _userSettings.ReportFolder;
             Directory.CreateDirectory(reportFolder);
-            string reportPath = Path.Combine(reportFolder, $"WindowLogger-Report-{DateTime.Now:yyyyMMdd-HHmmss}.xlsx");
+            string reportPath = CreateReportPath(reportFolder, DateTime.Now);
             string configuration = AppSettingsJson.Serialize(_settings);
             var startInfo = new ProcessStartInfo(AnalyserExe)
             {
@@ -1021,6 +1021,9 @@ public partial class MainWindow : Window
             MessageBox.Show(this, ex.Message, "Report Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
+
+    internal static string CreateReportPath(string folder, DateTime timestamp) =>
+        Path.Combine(folder, $"WindowLogger-Report-{timestamp:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.xlsx");
 
     private void RunDiagnostics_Click(object sender, RoutedEventArgs e)
     {
@@ -1589,6 +1592,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        CommitApplicationEditor();
         ApplicationDefinition application = _settings.Applications[index];
         _settings.Applications.RemoveAt(index);
         _settings.Applications.Insert(newIndex, application);

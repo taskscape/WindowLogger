@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\WindowLogger.Shared\WindowLogger.Shared.csproj" />
+    <InternalsVisibleTo Include="WindowLogger.Tests" />
   </ItemGroup>
 
 </Project>

@@ -12,6 +12,7 @@
     <ProjectReference Include="..\WindowLogger\WindowLogger.csproj" />
     <ProjectReference Include="..\WindowAnalyser\WindowAnalyser.csproj" />
     <ProjectReference Include="..\WindowLoggerConfigGui\WindowLoggerConfigGui.csproj" />
+    <InternalsVisibleTo Include="WindowLogger.Tests" />
   </ItemGroup>
 
   <ItemGroup>

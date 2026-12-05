@@ -106,7 +106,7 @@ public sealed class AnalysisEngine
     {
         Add(_windows, new DailyWindowKey(
             date,
-            ExtractAppName(source.WindowTitle),
+            source.WindowTitle,
             source.Status), duration);
 
         string? applicationName = evaluation.MatchedApplication;
@@ -132,8 +132,6 @@ public sealed class AnalysisEngine
         }
         return evaluation;
     }
-
-    private static string ExtractAppName(string windowTitle) => windowTitle.Split('-', '—').Last().Trim();
 
     private static void Add<TKey>(Dictionary<TKey, TimeSpan> totals, TKey key, TimeSpan duration)
         where TKey : notnull

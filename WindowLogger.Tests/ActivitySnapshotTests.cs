@@ -41,6 +41,33 @@ public sealed class ActivitySnapshotTests
     }
 
     [Test]
+    public void Restart_after_a_backward_utc_change_preserves_both_sessions()
+    {
+        using var database = new ActivityDatabase(_path);
+        DateTime firstEnd = Start.AddMinutes(10);
+        database.Import([Marker(Start, "SessionStart"), Usage(Start), Marker(firstEnd, "SessionEnd")]);
+
+        var time = new ManualTimeProvider(firstEnd.AddMinutes(-15));
+        var clock = new CollectorClock(time);
+        clock.AlignWithHistory(database.ReadRecent(1).Single().UtcTimestamp);
+        DateTime restart = clock.UtcNow;
+        database.Append(Marker(restart, "SessionStart"));
+        database.Append(ActivityRecord.Create(restart, "Browser", "Active"));
+        time.Advance(TimeSpan.FromMinutes(10));
+        DateTime end = clock.UtcNow;
+        database.Append(Marker(end, "SessionEnd"));
+
+        var windows = new AnalysisEngine(new AppSettings()).Analyze(new SqliteLogReader().Read(_path)).Windows;
+        Assert.Multiple(() =>
+        {
+            Assert.That(restart, Is.EqualTo(firstEnd));
+            Assert.That(windows.Single(row => row.Window == "Editor").Minutes, Is.EqualTo(10));
+            Assert.That(windows.Single(row => row.Window == "Browser").Minutes, Is.EqualTo(10));
+            Assert.That(TimelineMinutes(database.ReadSnapshot(), Start, end), Is.EqualTo(20));
+        });
+    }
+
+    [Test]
     public void Legacy_database_can_be_read_before_migration_and_keeps_its_local_times_afterward()
     {
         DateTime localStart = new(2026, 1, 10, 10, 0, 0);
@@ -152,6 +179,43 @@ public sealed class ActivitySnapshotTests
     }
 
     [Test]
+    public void Scheduled_retention_prunes_newly_expired_history_without_reopening_the_database()
+    {
+        using var database = new ActivityDatabase(_path);
+        database.Import([Marker(Start, "SessionStart"), Usage(Start), Marker(Start.AddMinutes(30), "SessionEnd")]);
+        var time = new ManualTimeProvider(Start.AddDays(1).AddMinutes(-15));
+        var retention = new ActivityRetention(1, cutoff => database.DeleteBefore(cutoff), time);
+
+        retention.RunIfDue();
+        Assert.That(database.Count, Is.EqualTo(3));
+        time.Advance(TimeSpan.FromMinutes(59));
+        Assert.That(retention.RunIfDue(), Is.EqualTo(TimeSpan.FromMinutes(1)));
+        Assert.That(database.Count, Is.EqualTo(3));
+        time.Advance(TimeSpan.FromMinutes(1));
+        retention.RunIfDue();
+        Assert.That(database.Count, Is.Zero);
+    }
+
+    [Test]
+    public void Scheduled_retention_retries_after_a_temporary_failure()
+    {
+        var time = new ManualTimeProvider(Start);
+        int attempts = 0;
+        var retention = new ActivityRetention(1, _ =>
+        {
+            if (++attempts == 1)
+            {
+                throw new IOException("Database busy.");
+            }
+        }, time);
+
+        Assert.That(retention.RunIfDue(), Is.EqualTo(TimeSpan.FromMinutes(1)));
+        time.Advance(TimeSpan.FromMinutes(1));
+        Assert.That(retention.RunIfDue(), Is.EqualTo(TimeSpan.FromHours(1)));
+        Assert.That(attempts, Is.EqualTo(2));
+    }
+
+    [Test]
     public void Range_export_clips_a_spanning_interval_even_if_no_record_falls_inside_the_range()
     {
         using var database = new ActivityDatabase(_path);
@@ -204,4 +268,15 @@ public sealed class ActivitySnapshotTests
 
     private static double WorkbookMinutes(string path) => new AnalysisEngine(new AppSettings())
         .Analyze(new SqliteLogReader().Read(path)).Windows.Sum(row => row.Minutes);
+
+    private sealed class ManualTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        private TimeSpan _elapsed;
+
+        public override DateTimeOffset GetUtcNow() => utcNow + _elapsed;
+        public override long GetTimestamp() => _elapsed.Ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public void Advance(TimeSpan by) => _elapsed += by;
+    }
 }

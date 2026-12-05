@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using Microsoft.VisualBasic.FileIO;
+using WindowLogger.Shared.IO;
 
 namespace WindowLogger.Shared.Activity;
 
@@ -81,24 +82,19 @@ public static class ActivityCsv
         }
     }
 
-    public static void Write(string path, IEnumerable<ActivityRecord> records)
-    {
-        string? directory = Path.GetDirectoryName(Path.GetFullPath(path));
-        if (!string.IsNullOrEmpty(directory))
+    public static void Write(string path, IEnumerable<ActivityRecord> records) =>
+        AtomicFile.Write(path, temporary =>
         {
-            Directory.CreateDirectory(directory);
-        }
-
-        using var writer = new StreamWriter(path, append: false, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        writer.WriteLine("Timestamp,WindowTitle,Status");
-        foreach (ActivityRecord record in records)
-        {
-            writer.WriteLine(string.Join(",",
-                Escape(new DateTimeOffset(record.UtcTimestamp).ToString("O", CultureInfo.InvariantCulture)),
-                Escape(record.WindowTitle),
-                Escape(record.Status)));
-        }
-    }
+            using var writer = new StreamWriter(temporary, append: false, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            writer.WriteLine("Timestamp,WindowTitle,Status");
+            foreach (ActivityRecord record in records)
+            {
+                writer.WriteLine(string.Join(",",
+                    Escape(new DateTimeOffset(record.UtcTimestamp).ToString("O", CultureInfo.InvariantCulture)),
+                    Escape(record.WindowTitle),
+                    Escape(record.Status)));
+            }
+        });
 
     private static bool TryParseTimestamp(string value, out DateTime timestamp)
     {

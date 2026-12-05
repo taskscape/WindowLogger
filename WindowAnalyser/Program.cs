@@ -69,8 +69,19 @@ internal static class Program
         }
 
         (DateTime? from, DateTime? to) = ParseDateRange(args, 3);
-        using var database = new ActivityDatabase(args[1], readOnly: true);
-        ActivityCsv.Write(args[2], database.ReadSnapshot(from, to));
+        string source = Path.GetFullPath(args[1]);
+        string destination = Path.GetFullPath(args[2]);
+        StringComparer pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        string[] databaseFiles = [source, $"{source}-wal", $"{source}-shm", $"{source}-journal"];
+        if (databaseFiles.Contains(destination, pathComparer))
+        {
+            throw new ArgumentException("The export destination must be separate from the activity database and its sidecar files.");
+        }
+
+        // Keep delete sharing closed on Windows while publishing, including when a path alias targets the database.
+        using FileStream sourceFile = File.Open(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var database = new ActivityDatabase(source, readOnly: true);
+        ActivityCsv.Write(destination, database.ReadSnapshot(from, to));
         Console.WriteLine($"CSV export saved to {args[2]}");
         return 0;
     }

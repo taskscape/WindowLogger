@@ -18,12 +18,15 @@ public sealed class TrayController : IDisposable
     private readonly MenuItem _generateReportItem;
     private readonly MenuItem _exportDataItem;
     private readonly MenuItem _importDataItem;
+    private readonly MenuItem _clearDataItem;
     private Process? _loggerProcess;
     private EventWaitHandle? _loggerStopEvent;
     private CollectorPauseControl? _loggerPauseControl;
     private bool _ownsLoggerProcess;
     private readonly DispatcherTimer _pauseStatusTimer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     private bool _analysisInProgress;
+    private bool _changingHistory;
+    private bool _stoppingLogger;
     private bool _disposed;
 
     private string LoggerExe => FindComponentPath("WindowLogger", "WindowLogger.exe");
@@ -51,6 +54,7 @@ public sealed class TrayController : IDisposable
         _generateReportItem = CreateMenuItem("Generate Report & Open", async (_, _) => await RunAnalysisAsync());
         _exportDataItem = CreateMenuItem("Export Activity to CSV...", async (_, _) => await ExportDataAsync());
         _importDataItem = CreateMenuItem("Import Activity from CSV...", async (_, _) => await ImportDataAsync());
+        _clearDataItem = CreateMenuItem("Clear Collected Data", async (_, _) => await ClearDataAsync());
 
         ContextMenu contextMenu = CreateContextMenu();
         contextMenu.Opened += (_, _) => UpdateMenuState();
@@ -73,7 +77,7 @@ public sealed class TrayController : IDisposable
         menu.Items.Add(new Separator());
         menu.Items.Add(CreateMenuItem("Edit Configuration (GUI)", (_, _) => OpenConfigGui()));
         menu.Items.Add(CreateMenuItem("Edit Configuration (JSON)", (_, _) => OpenConfigJson()));
-        menu.Items.Add(CreateMenuItem("Clear Collected Data", async (_, _) => await ClearDataAsync()));
+        menu.Items.Add(_clearDataItem);
         menu.Items.Add(new Separator());
         menu.Items.Add(CreateMenuItem("Exit", (_, _) => Wpf.Application.Current.Shutdown()));
         return menu;
@@ -117,7 +121,7 @@ public sealed class TrayController : IDisposable
 
     private void StartLogger(bool? startPaused = null)
     {
-        if (IsLoggerRunning())
+        if (_disposed || _changingHistory || _stoppingLogger || IsLoggerRunning())
         {
             return;
         }
@@ -176,7 +180,8 @@ public sealed class TrayController : IDisposable
 
     private void RequestPause(bool paused)
     {
-        if (_ownsLoggerProcess && IsLoggerRunning() && _loggerPauseControl?.TryRequestPause(paused) == true)
+        if (!_changingHistory && !_stoppingLogger && _ownsLoggerProcess && IsLoggerRunning() &&
+            _loggerPauseControl?.TryRequestPause(paused) == true)
         {
             _pauseStatusTimer.Start();
             UpdateMenuState();
@@ -185,46 +190,57 @@ public sealed class TrayController : IDisposable
 
     private async Task StopLoggerAsync(bool showNotification = true)
     {
-        if (_loggerProcess is null)
+        if (_stoppingLogger || (_changingHistory && showNotification) || _loggerProcess is not { } process)
         {
             return;
         }
 
+        _stoppingLogger = true;
+        UpdateMenuState();
         try
         {
-            if (!_loggerProcess.HasExited)
+            if (!process.HasExited)
             {
                 _loggerStopEvent?.Set();
-                if (!await WaitForExitAsync(_loggerProcess, TimeSpan.FromSeconds(3)))
+                if (!await WaitForExitAsync(process, TimeSpan.FromSeconds(3)))
                 {
-                    _loggerProcess.Kill(entireProcessTree: true);
-                    await WaitForExitAsync(_loggerProcess, TimeSpan.FromSeconds(1));
+                    if (!process.HasExited)
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
+                    if (!await WaitForExitAsync(process, TimeSpan.FromSeconds(1)))
+                    {
+                        throw new TimeoutException("The logger is still running after the stop request.");
+                    }
                 }
             }
 
-            if (showNotification)
+            if (ReferenceEquals(_loggerProcess, process))
+            {
+                DisposeLoggerHandles();
+            }
+            if (showNotification && !_disposed)
             {
                 _trayIcon.ShowBalloon("Window Logger", "Logging stopped.");
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (showNotification)
         {
-            if (showNotification)
+            if (!_disposed)
             {
                 ShowError($"Failed to stop logger: {ex.Message}");
             }
         }
         finally
         {
-            DisposeLoggerHandles();
+            _stoppingLogger = false;
+            UpdateMenuState();
         }
-
-        UpdateMenuState();
     }
 
     private async Task RunAnalysisAsync()
     {
-        if (_analysisInProgress)
+        if (_analysisInProgress || _changingHistory)
         {
             return;
         }
@@ -246,11 +262,8 @@ public sealed class TrayController : IDisposable
                 return;
             }
 
-            if (File.Exists(ReportFile))
-            {
-                File.Delete(ReportFile);
-            }
-            Directory.CreateDirectory(Path.GetDirectoryName(ReportFile) ?? AppContext.BaseDirectory);
+            string reportPath = ReportFile;
+            Directory.CreateDirectory(Path.GetDirectoryName(reportPath) ?? AppContext.BaseDirectory);
 
             var startInfo = new ProcessStartInfo
             {
@@ -261,7 +274,7 @@ public sealed class TrayController : IDisposable
                 WorkingDirectory = Path.GetDirectoryName(AnalyserExe)
             };
             startInfo.ArgumentList.Add(DatabaseFile);
-            startInfo.ArgumentList.Add(ReportFile);
+            startInfo.ArgumentList.Add(reportPath);
 
             using Process process = Process.Start(startInfo)
                 ?? throw new InvalidOperationException("The analyser process could not be created.");
@@ -269,14 +282,14 @@ public sealed class TrayController : IDisposable
             await process.WaitForExitAsync();
             string errorOutput = (await errorOutputTask).Trim();
 
-            if (process.ExitCode != 0 || !File.Exists(ReportFile))
+            if (process.ExitCode != 0 || !File.Exists(reportPath))
             {
                 string details = string.IsNullOrWhiteSpace(errorOutput) ? string.Empty : $"\n\n{errorOutput}";
                 ShowError($"Report generation failed with exit code {process.ExitCode}.{details}");
                 return;
             }
 
-            Process.Start(new ProcessStartInfo(ReportFile) { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(reportPath) { UseShellExecute = true });
         }
         catch (Exception ex)
         {
@@ -291,7 +304,7 @@ public sealed class TrayController : IDisposable
 
     private async Task ExportDataAsync()
     {
-        if (_analysisInProgress || !File.Exists(DatabaseFile))
+        if (_analysisInProgress || _changingHistory || !File.Exists(DatabaseFile))
         {
             return;
         }
@@ -329,7 +342,7 @@ public sealed class TrayController : IDisposable
 
     private async Task ImportDataAsync()
     {
-        if (_analysisInProgress)
+        if (!CanChangeHistory())
         {
             return;
         }
@@ -362,33 +375,16 @@ public sealed class TrayController : IDisposable
             return;
         }
 
-        bool wasRunning = IsLoggerRunning();
-        bool wasPaused = wasRunning && _loggerPauseControl?.IsPauseRequested == true;
-        _analysisInProgress = true;
-        UpdateMenuState();
         try
         {
-            if (wasRunning)
+            if (await ChangeHistoryAsync(() => RunAnalyserCommandAsync(["import", dialog.FileName, DatabaseFile, "--replace"])))
             {
-                await StopLoggerAsync(showNotification: false);
+                _trayIcon.ShowBalloon("Window Logger", "CSV activity imported successfully.");
             }
-
-            await RunAnalyserCommandAsync(["import", dialog.FileName, DatabaseFile, "--replace"]);
-            _trayIcon.ShowBalloon("Window Logger", "CSV activity imported successfully.");
         }
         catch (Exception ex)
         {
             ShowError($"CSV import failed: {ex.Message}");
-        }
-        finally
-        {
-            if (wasRunning)
-            {
-                StartLogger(startPaused: wasPaused);
-            }
-
-            _analysisInProgress = false;
-            UpdateMenuState();
         }
     }
 
@@ -466,6 +462,10 @@ public sealed class TrayController : IDisposable
 
     private async Task ClearDataAsync()
     {
+        if (!CanChangeHistory())
+        {
+            return;
+        }
         if (IsLoggerRunning() && !_ownsLoggerProcess)
         {
             ShowError("Activity cannot be cleared because this tray instance does not own the running logger. Stop that logger first.");
@@ -484,26 +484,69 @@ public sealed class TrayController : IDisposable
 
         try
         {
-            bool wasRunning = IsLoggerRunning();
-            bool wasPaused = wasRunning && _loggerPauseControl?.IsPauseRequested == true;
-            if (wasRunning)
+            if (await ChangeHistoryAsync(() =>
             {
-                await StopLoggerAsync(showNotification: false);
-            }
-
-            DeleteDatabaseFiles(DatabaseFile);
-
-            if (wasRunning)
+                DeleteDatabaseFiles(DatabaseFile);
+                return Task.CompletedTask;
+            }))
             {
-                StartLogger(startPaused: wasPaused);
+                _trayIcon.ShowBalloon("Data Cleared", "The activity database has been deleted.");
             }
-
-            _trayIcon.ShowBalloon("Data Cleared", "The activity database has been deleted.");
         }
         catch (Exception ex)
         {
             ShowError($"Failed to clear data: {ex.Message}");
         }
+    }
+
+    private bool CanChangeHistory() => !_disposed && !_analysisInProgress && !_changingHistory && !_stoppingLogger;
+
+    private async Task<bool> ChangeHistoryAsync(Func<Task> changeHistory)
+    {
+        if (!CanChangeHistory())
+        {
+            return false;
+        }
+
+        bool wasRunning = IsLoggerRunning();
+        if (wasRunning && !_ownsLoggerProcess)
+        {
+            throw new InvalidOperationException("Stop the external logger before changing activity history.");
+        }
+        bool wasPaused = _loggerPauseControl?.IsPauseRequested == true;
+        bool stopped = false;
+        _changingHistory = true;
+        UpdateMenuState();
+        try
+        {
+            await RunWithCollectorStoppedAsync(async () =>
+            {
+                if (wasRunning)
+                {
+                    await StopLoggerAsync(showNotification: false);
+                    stopped = true;
+                }
+            }, CollectorInstance.TryAcquire, changeHistory);
+            return !_disposed;
+        }
+        finally
+        {
+            _changingHistory = false;
+            if (stopped)
+            {
+                StartLogger(startPaused: wasPaused);
+            }
+            UpdateMenuState();
+        }
+    }
+
+    internal static async Task RunWithCollectorStoppedAsync(
+        Func<Task> stopLogger, Func<IDisposable?> acquireCollectorInstance, Func<Task> changeHistory)
+    {
+        await stopLogger();
+        using IDisposable collectorInstance = acquireCollectorInstance()
+            ?? throw new InvalidOperationException("A collector is already running. Stop it before changing activity history.");
+        await changeHistory();
     }
 
     private void CheckExistingProcess()
@@ -542,19 +585,25 @@ public sealed class TrayController : IDisposable
 
     private void UpdateMenuState()
     {
+        if (_disposed)
+        {
+            return;
+        }
         bool isRunning = IsLoggerRunning();
         bool owned = isRunning && _ownsLoggerProcess;
+        bool trackingBusy = _stoppingLogger || _changingHistory;
         CollectorPauseState pauseState = _loggerPauseControl?.State ?? CollectorPauseState.Tracking;
         bool pending = owned && pauseState is CollectorPauseState.Pausing or CollectorPauseState.Resuming;
-        _startLoggingItem.IsEnabled = !isRunning;
-        _stopLoggingItem.IsEnabled = isRunning;
-        _pauseLoggingItem.IsEnabled = owned && pauseState == CollectorPauseState.Tracking;
-        _resumeLoggingItem.IsEnabled = owned && pauseState == CollectorPauseState.Paused;
+        _startLoggingItem.IsEnabled = !isRunning && !trackingBusy;
+        _stopLoggingItem.IsEnabled = isRunning && !trackingBusy;
+        _pauseLoggingItem.IsEnabled = owned && !trackingBusy && pauseState == CollectorPauseState.Tracking;
+        _resumeLoggingItem.IsEnabled = owned && !trackingBusy && pauseState == CollectorPauseState.Paused;
         _pauseLoggingItem.Header = owned && pauseState == CollectorPauseState.Pausing ? "Pausing…" : "Pause Logging";
         _resumeLoggingItem.Header = owned && pauseState == CollectorPauseState.Resuming ? "Resuming…" : "Resume Logging";
-        _generateReportItem.IsEnabled = !_analysisInProgress;
-        _exportDataItem.IsEnabled = !_analysisInProgress && File.Exists(DatabaseFile);
-        _importDataItem.IsEnabled = !_analysisInProgress && (!isRunning || _ownsLoggerProcess);
+        _generateReportItem.IsEnabled = !_analysisInProgress && !_changingHistory;
+        _exportDataItem.IsEnabled = _generateReportItem.IsEnabled && File.Exists(DatabaseFile);
+        _importDataItem.IsEnabled = CanChangeHistory() && (!isRunning || owned);
+        _clearDataItem.IsEnabled = _importDataItem.IsEnabled;
 
         if (!pending && _pauseStatusTimer.IsEnabled)
         {

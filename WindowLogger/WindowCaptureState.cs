@@ -5,7 +5,7 @@ internal sealed class WindowCaptureState
     private Capture? _persisted;
     private Capture? _pending;
 
-    public bool Observe(
+    public void Observe(
         DateTime observedAt,
         bool inactive,
         WindowInfo? window,
@@ -13,15 +13,10 @@ internal sealed class WindowCaptureState
         Action<DateTime, string, string, string> append)
     {
         Flush(append);
-        if (!inactive && window is null)
-        {
-            return false;
-        }
-
-        WindowInfo? current = window ?? _persisted?.Window;
+        WindowInfo? current = inactive ? window ?? _persisted?.Window : window;
         if (_persisted is { } previous && previous.Inactive == inactive && previous.Window == current)
         {
-            return true;
+            return;
         }
 
         string executable = current is not { } identified ? "unknown"
@@ -30,7 +25,6 @@ internal sealed class WindowCaptureState
                 : executableFor(identified.ProcessId);
         _pending = new Capture(observedAt, inactive, current, executable);
         Flush(append);
-        return true;
     }
 
     public void Flush(Action<DateTime, string, string, string> append)
